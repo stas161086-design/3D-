@@ -62,6 +62,16 @@ export async function vstParams(payload: VstParamPayload): Promise<string> {
   return runHost(["params", "--plugin", payload.path, "--class", payload.classId]);
 }
 
+export async function vstEditor(payload: VstParamPayload & { name: string; params: Record<string, number> }): Promise<string> {
+  return runHost([
+    "editor",
+    "--plugin", payload.path,
+    "--class", payload.classId,
+    "--name", payload.name,
+    "--params", paramArg(payload.params),
+  ]);
+}
+
 async function withTemp<T>(work: (dir: string) => Promise<T>): Promise<T> {
   const dir = await mkdtemp(path.join(os.tmpdir(), "argon-vst-"));
   try {

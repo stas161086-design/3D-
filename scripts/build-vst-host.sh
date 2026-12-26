@@ -19,12 +19,13 @@ fi
 g++ -std=c++17 -O2 -fPIC \
   -I"$SDK" \
   "$ROOT/native/vst-host/main.cpp" \
+  "$ROOT/native/vst-host/editor_linux.cpp" \
   "$SDK/public.sdk/source/vst/hosting/plugprovider.cpp" \
   "$SDK/public.sdk/source/vst/hosting/module_linux.cpp" \
   /tmp/vst3build/lib/Release/libsdk_hosting.a \
   /tmp/vst3build/lib/Release/libsdk_common.a \
   /tmp/vst3build/lib/Release/libbase.a \
   /tmp/vst3build/lib/Release/libpluginterfaces.a \
-  -ldl -lpthread -o "$OUT/argon-vst-host"
+  -ldl -lpthread -lX11 -o "$OUT/argon-vst-host"
 
 echo "built $OUT/argon-vst-host"
