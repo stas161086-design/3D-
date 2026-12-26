@@ -1,6 +1,30 @@
 export type TrackType = "audio" | "instrument";
 export type InstrumentKind = "synth" | "drums" | "sampler";
 export type EffectType = "eq" | "compressor" | "reverb" | "delay" | "chorus" | "distortion" | "limiter";
+export type InsertType = EffectType | "vst";
+
+export interface VstPluginRef {
+  path: string;
+  classId: string;
+  name: string;
+  vendor: string;
+  instrument: boolean;
+  params: Record<string, number>;
+}
+
+export interface VstParamInfo {
+  id: number;
+  title: string;
+  value: number;
+}
+
+export interface VstScanItem {
+  path: string;
+  classId: string;
+  name: string;
+  vendor: string;
+  instrument: boolean;
+}
 export type Locale = "ru" | "en";
 
 export interface NoteEvent {
@@ -36,9 +60,10 @@ export interface Region {
 
 export interface EffectSlot {
   id: string;
-  type: EffectType;
+  type: InsertType;
   enabled: boolean;
   params: Record<string, number>;
+  vst?: VstPluginRef | null;
 }
 
 export interface Send {
@@ -82,6 +107,7 @@ export interface Track {
   synth: SynthParams;
   samplerRoot: number;
   samplerWav: string | null;
+  vst: VstPluginRef | null;
   liveCells: LiveCell[];
 }
 

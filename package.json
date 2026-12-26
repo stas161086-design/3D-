@@ -13,7 +13,9 @@
     "build": "npm run build:renderer && npm run build:electron",
     "start": "npm run build && electron .",
     "test": "vitest run",
-    "dist:win": "npm run build && electron-builder --win portable zip --x64",
+    "build:vst": "bash scripts/build-vst-host.sh",
+    "build:vst:win": "bash scripts/build-vst-host-win.sh",
+    "dist:win": "npm run build:vst:win && npm run build && electron-builder --win portable zip --x64",
     "dist:win:nsis": "npm run build && electron-builder --win nsis portable zip --x64"
   },
   "devDependencies": {

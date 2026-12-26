@@ -13,6 +13,25 @@ describe("project", () => {
     expect(restored.tracks).toHaveLength(3);
     expect(restored.tracks[0].regions[0].notes.length).toBeGreaterThan(8);
   });
+
+  it("keeps a VST3 assignment and fills it in for older projects", () => {
+    const project = createDemoProject();
+    project.tracks[1].vst = {
+      path: "C:\\\\Program Files\\\\Common Files\\\\VST3\\\\Example.vst3",
+      classId: "ABC",
+      name: "Example",
+      vendor: "Test",
+      instrument: true,
+      params: { "100": 0.25 },
+    };
+    const restored = parseProject(serializeProject(project));
+    expect(restored.tracks[1].vst?.name).toBe("Example");
+    expect(restored.tracks[1].vst?.params["100"]).toBe(0.25);
+
+    const legacy = JSON.parse(serializeProject(createDemoProject())) as { tracks: { vst?: unknown }[] };
+    for (const track of legacy.tracks) delete track.vst;
+    expect(parseProject(JSON.stringify(legacy)).tracks[0].vst).toBeNull();
+  });
 });
 
 describe("time and quantize", () => {

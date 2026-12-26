@@ -34,6 +34,11 @@ export function createEffect(ctx: BaseAudioContext, slot: EffectSlot): EffectNod
   const output = ctx.createGain();
   const nodes: AudioNode[] = [input, output];
 
+  if (slot.type === "vst") {
+    input.connect(output);
+    return { input, output, update: () => undefined, dispose: () => nodes.forEach((node) => node.disconnect()) };
+  }
+
   if (slot.type === "eq") {
     const low = ctx.createBiquadFilter();
     low.type = "lowshelf";

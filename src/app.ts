@@ -1,4 +1,5 @@
 import { engine } from "./engine/audioEngine";
+import { projectUsesVst, renderVstNote, renderVstTrack, trackUsesVst } from "./engine/vstRender";
 import { host } from "./host";
 import { t, type MessageKey } from "./i18n";
 import { generateDrumPart, type DrumStyle } from "./shared/drumGen";
@@ -20,7 +21,7 @@ import {
 } from "./shared/project";
 import { GRID, quantizeNotes } from "./shared/quantize";
 import { clamp, formatPosition, PPQ, secondsToTicks, ticksPerBar } from "./shared/time";
-import type { EffectType, Locale, NoteEvent, Project, Region, Track } from "./shared/types";
+import type { EffectType, Locale, NoteEvent, Project, Region, Track, VstParamInfo, VstPluginRef, VstScanItem } from "./shared/types";
 import { base64ToBytes, bytesToBase64, decodeWav } from "./shared/wav";
 
 type EditorTab = "piano" | "steps" | "mixer" | "loops" | "audio" | "auto" | "drums";
@@ -35,6 +36,21 @@ const PX_PER_BAR = 160;
 const KEYBOARD: Record<string, number> = {
   a: 60, w: 61, s: 62, e: 63, d: 64, f: 65, t: 66, g: 67, y: 68, h: 69, u: 70, j: 71, k: 72,
 };
+
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[char] ?? char);
+}
+
+function pluginRef(item: VstScanItem, params: VstParamInfo[]): VstPluginRef {
+  return {
+    path: item.path,
+    classId: item.classId,
+    name: item.name,
+    vendor: item.vendor,
+    instrument: item.instrument,
+    params: Object.fromEntries(params.map((param) => [String(param.id), param.value])),
+  };
+}
 
 export function mountApp(root: HTMLElement): void {
   const app = new StudioApp(root);
@@ -63,6 +79,10 @@ class StudioApp {
   private drumComplexity = 0.45;
   private drumLoudness = 0.7;
   private raf = 0;
+  private vstPlugins: VstScanItem[] = [];
+  private vstParams = new Map<string, VstParamInfo[]>();
+  private vstReady = false;
+  private vstNote = "";
 
   constructor(private root: HTMLElement) {}
 
@@ -81,6 +101,7 @@ class StudioApp {
       this.render();
     };
     void engine.setProject(this.project);
+    void this.scanVst();
   }
 
   private tr(key: MessageKey): string {
@@ -98,6 +119,8 @@ class StudioApp {
   private commit(mutator: () => void): void {
     this.history.snapshot(this.project);
     mutator();
+    this.vstReady = false;
+    engine.clearVstRenders();
     void engine.setProject(this.project);
     this.render();
   }
@@ -147,7 +170,15 @@ class StudioApp {
                 ${this.locale === "ru" ? preset.nameRu : preset.nameEn}
                 <small>${preset.instrument}</small>
               </div>`).join("")}
-            <div class="help">${this.tr("device")}<br>${this.tr("buffer")}<br>${this.tr("vstMissing")}</div>
+            <h2>VST3</h2>
+            <div class="mini" style="padding:0 10px 6px"><button data-act="scan-vst">${this.tr("scanVst")}</button></div>
+            <div class="help">${this.vstNote || this.tr("vstHint")}</div>
+            ${this.vstPlugins.map((plugin, index) => `
+              <div class="preset" data-vst="${index}">
+                ${escapeHtml(plugin.name)}
+                <small>${escapeHtml(plugin.vendor)} · ${plugin.instrument ? this.tr("vstInstrument") : this.tr("vstEffect")}</small>
+              </div>`).join("")}
+            <div class="help">${this.tr("device")}<br>${this.tr("buffer")}</div>
           </aside>
           <section class="center">
             <div class="tracks">
@@ -233,7 +264,7 @@ class StudioApp {
             ${["eq", "compressor", "reverb", "delay", "chorus", "distortion", "limiter"].map((fx) => `<option value="${fx}">${fx}</option>`).join("")}
           </select>
         </label>
-        <small>${track.inserts.map((fx) => fx.type).join(", ") || this.tr("empty")}</small>
+        <small>${track.inserts.map((fx) => fx.type === "vst" ? (fx.vst?.name ?? "VST3") : fx.type).join(", ") || this.tr("empty")}</small>
         <label>${this.tr("send")} 1<input data-send="${track.id}" data-aux="${this.project.auxes[0]?.id ?? ""}" type="range" min="0" max="1" step="0.01" value="${track.sends.find((s) => s.auxId === this.project.auxes[0]?.id)?.amount ?? 0}"></label>
       </div>`).join("");
     const aux = this.project.auxes.map((bus) => `
@@ -309,6 +340,19 @@ class StudioApp {
       <div class="field"><label>${this.tr("volume")}</label><input data-insp-vol type="range" min="0" max="1.4" step="0.01" value="${track.volume}"></div>
       <div class="field"><label>${this.tr("pan")}</label><input data-insp-pan type="range" min="-1" max="1" step="0.01" value="${track.pan}"></div>
       ${track.instrument === "sampler" ? `<div class="field"><button data-act="sample">${this.tr("loadSample")}</button></div>` : ""}
+      ${track.vst ? `<div class="field"><label>VST3</label><div>${escapeHtml(track.vst.name)}</div><button data-act="clear-vst">${this.tr("remove")}</button></div>
+        ${(this.vstParams.get(track.id) ?? []).slice(0, 12).map((param) => `
+          <div class="field"><label>${escapeHtml(param.title)}</label>
+            <input data-vst-param="${param.id}" type="range" min="0" max="1" step="0.01" value="${track.vst?.params[String(param.id)] ?? param.value}">
+          </div>`).join("")}` : ""}
+      ${track.inserts.filter((slot) => slot.type === "vst" && slot.vst).map((slot) => `
+        <div class="field"><label>${escapeHtml(slot.vst?.name ?? "VST3")}</label>
+          <button data-clear-insert="${slot.id}">${this.tr("remove")}</button>
+        </div>
+        ${(this.vstParams.get(slot.id) ?? []).slice(0, 8).map((param) => `
+          <div class="field"><label>${escapeHtml(param.title)}</label>
+            <input data-vst-insert="${slot.id}" data-vst-param="${param.id}" type="range" min="0" max="1" step="0.01" value="${slot.vst?.params[String(param.id)] ?? param.value}">
+          </div>`).join("")}`).join("")}
       ${region ? `
         <div class="field"><label>${this.tr("region")}</label><input data-region-name value="${region.name}"></div>
         <div class="field"><label>${this.tr("start")}</label><input data-region-start type="number" value="${region.start}"></div>
@@ -342,6 +386,10 @@ class StudioApp {
     this.root.querySelectorAll<HTMLElement>("[data-preset]").forEach((el) => {
       el.addEventListener("click", () => this.applyPreset(el.dataset.preset ?? ""));
     });
+    this.root.querySelectorAll<HTMLElement>("[data-vst]").forEach((el) => {
+      el.addEventListener("click", () => void this.assignVst(Number(el.dataset.vst)));
+    });
+    this.bindVstControls();
     this.root.querySelectorAll<HTMLElement>("[data-select-track]").forEach((el) => {
       el.addEventListener("click", () => {
         this.selectedTrackId = el.dataset.selectTrack ?? null;
@@ -509,7 +557,7 @@ class StudioApp {
       if (x < 36) {
         const pitch = 84 - Math.floor((y / rect.height) * 60);
         const track = this.track();
-        if (track) engine.previewNote(track, pitch);
+        if (track) void this.preview(track, pitch);
         return;
       }
       const pitch = 84 - Math.floor((y / rect.height) * 60);
@@ -576,6 +624,7 @@ class StudioApp {
       } else {
         engine.launchLive(track, cell.region, this.project);
         this.liveOn.set(track.id, cell.id);
+        if (trackUsesVst(track)) this.vstReady = false;
         if (this.recordPerformance) this.performanceLog.push({ trackId: track.id, region: cell.region, start: this.position });
         if (!this.playing) void this.togglePlay();
       }
@@ -587,6 +636,7 @@ class StudioApp {
         const cell = track.liveCells.find((item) => item.scene === scene && item.region);
         if (cell?.region) {
           engine.launchLive(track, cell.region, this.project);
+          if (trackUsesVst(track)) this.vstReady = false;
           this.liveOn.set(track.id, cell.id);
           if (this.recordPerformance) this.performanceLog.push({ trackId: track.id, region: cell.region, start: this.position });
         }
@@ -630,6 +680,8 @@ class StudioApp {
       this.selectedRegionId = null;
       this.history.clear();
       this.position = 0;
+      this.vstReady = false;
+      engine.clearVstRenders();
       void engine.setProject(this.project);
       this.render();
     } else if (action === "demo") {
@@ -637,6 +689,8 @@ class StudioApp {
       this.selectedTrackId = this.project.tracks[0]?.id ?? null;
       this.selectedRegionId = this.project.tracks[0]?.regions[0]?.id ?? null;
       this.history.clear();
+      this.vstReady = false;
+      engine.clearVstRenders();
       void engine.setProject(this.project);
       this.render();
     } else if (action === "save") {
@@ -650,6 +704,8 @@ class StudioApp {
       this.selectedTrackId = this.project.tracks[0]?.id ?? null;
       this.selectedRegionId = this.project.tracks[0]?.regions[0]?.id ?? null;
       this.status = this.tr("opened");
+      this.vstReady = false;
+      engine.clearVstRenders();
       void engine.setProject(this.project);
       this.render();
     } else if (action === "import") await this.importFile();
@@ -657,16 +713,21 @@ class StudioApp {
     else if (action === "midi") await this.exportMidi();
     else if (action === "undo") {
       const prev = this.history.undo(this.project);
-      if (prev) { this.project = prev; void engine.setProject(this.project); this.render(); }
+      if (prev) { this.project = prev; this.vstReady = false; engine.clearVstRenders(); void engine.setProject(this.project); this.render(); }
     } else if (action === "redo") {
       const next = this.history.redo(this.project);
-      if (next) { this.project = next; void engine.setProject(this.project); this.render(); }
+      if (next) { this.project = next; this.vstReady = false; engine.clearVstRenders(); void engine.setProject(this.project); this.render(); }
     } else if (action === "play") await this.togglePlay();
     else if (action === "record") await this.toggleRecord();
     else if (action === "metro") { this.metronome = !this.metronome; engine.setMetronome(this.metronome); this.render(); }
     else if (action === "cycle") { this.project.cycle.enabled = !this.project.cycle.enabled; this.render(); }
     else if (action === "count") { this.countIn = !this.countIn; this.render(); }
     else if (action === "lang") { this.locale = this.locale === "ru" ? "en" : "ru"; this.render(); }
+    else if (action === "scan-vst") await this.scanVst();
+    else if (action === "clear-vst") {
+      const track = this.track();
+      if (track) this.commit(() => { track.vst = null; });
+    }
     else if (action === "add-inst") this.addTrack("instrument", "synth");
     else if (action === "add-audio") this.addTrack("audio", "sampler");
     else if (action === "add-drums") this.addTrack("instrument", "drums");
@@ -717,6 +778,7 @@ class StudioApp {
       track.presetId = preset.id;
       track.instrument = preset.instrument;
       track.synth = { ...preset.synth };
+      track.vst = null;
     });
   }
 
@@ -802,6 +864,141 @@ class StudioApp {
     });
   }
 
+  private async scanVst(): Promise<void> {
+    this.vstNote = this.tr("vstScanning");
+    this.render();
+    try {
+      if (!(await host.vstAvailable())) {
+        this.vstPlugins = [];
+        this.vstNote = this.tr("vstHostMissing");
+      } else {
+        this.vstPlugins = JSON.parse(await host.vstScan()) as VstScanItem[];
+        this.vstNote = this.vstPlugins.length ? `${this.tr("vstFound")}: ${this.vstPlugins.length}` : this.tr("vstNone");
+      }
+    } catch (error) {
+      this.vstPlugins = [];
+      this.vstNote = error instanceof Error ? error.message : String(error);
+    }
+    this.render();
+  }
+
+  private async readParams(plugin: VstScanItem): Promise<VstParamInfo[]> {
+    return JSON.parse(await host.vstParams({ path: plugin.path, classId: plugin.classId })) as VstParamInfo[];
+  }
+
+  private async assignVst(index: number): Promise<void> {
+    const plugin = this.vstPlugins[index];
+    if (!plugin) return;
+    try {
+      const params = await this.readParams(plugin);
+      const ref = pluginRef(plugin, params);
+      if (plugin.instrument) {
+        let track = this.track();
+        this.commit(() => {
+          if (!track || track.type !== "instrument") {
+            track = createTrack("instrument", this.project.tracks.length, "synth");
+            this.project.tracks.push(track);
+            this.selectedTrackId = track.id;
+          }
+          track.vst = ref;
+          track.name = plugin.name;
+          if (track.regions.length === 0) {
+            const region = createRegion({ name: plugin.name, start: 0, length: ticksPerBar() * 4, notes: [createNote(60, 0, PPQ, 100)], color: track.color });
+            track.regions.push(region);
+            this.selectedRegionId = region.id;
+          }
+        });
+        if (track) this.vstParams.set(track.id, params);
+      } else {
+        const track = this.track();
+        if (!track || track.inserts.length >= 4) return;
+        const slotId = uid("fx");
+        this.commit(() => {
+          track.inserts.push({ id: slotId, type: "vst", enabled: true, params: {}, vst: ref });
+        });
+        this.vstParams.set(slotId, params);
+      }
+      this.status = plugin.name;
+      this.render();
+    } catch (error) {
+      this.status = error instanceof Error ? error.message : String(error);
+      this.render();
+    }
+  }
+
+  private bindVstControls(): void {
+    this.root.querySelectorAll<HTMLInputElement>("[data-vst-param]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const track = this.track();
+        if (!track) return;
+        const id = el.dataset.vstParam ?? "";
+        const insertId = el.dataset.vstInsert;
+        this.commit(() => {
+          if (insertId) {
+            const slot = track.inserts.find((item) => item.id === insertId);
+            if (slot?.vst) slot.vst.params[id] = Number(el.value);
+          } else if (track.vst) track.vst.params[id] = Number(el.value);
+        });
+      });
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-clear-insert]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const track = this.track();
+        if (!track) return;
+        this.commit(() => { track.inserts = track.inserts.filter((slot) => slot.id !== el.dataset.clearInsert); });
+      });
+    });
+  }
+
+  private liveRegionsFor(track: Track): Region[] {
+    const cellId = this.liveOn.get(track.id);
+    const cell = track.liveCells.find((item) => item.id === cellId);
+    return cell?.region ? [{ ...cell.region, start: 0, loopCount: 64 }] : [];
+  }
+
+  private async prepareVst(): Promise<void> {
+    if (!projectUsesVst(this.project)) {
+      engine.clearVstRenders();
+      this.vstReady = true;
+      return;
+    }
+    if (this.vstReady) return;
+    if (!(await host.vstAvailable())) throw new Error(this.tr("vstHostMissing"));
+    this.status = this.tr("vstRendering");
+    this.render();
+    const renders = new Map<string, string>();
+    for (const track of this.project.tracks) {
+      if (!trackUsesVst(track)) continue;
+      const wav = await renderVstTrack(
+        this.project,
+        track,
+        (seconds, sampleRate) => engine.renderTrackDry(this.project, track, seconds, sampleRate),
+        this.liveRegionsFor(track),
+      );
+      renders.set(track.id, bytesToBase64(wav));
+    }
+    engine.setVstRenders(renders);
+    await engine.setProject(this.project);
+    this.vstReady = true;
+    this.status = "";
+  }
+
+  private async preview(track: Track, pitch: number, velocity = 100): Promise<void> {
+    await engine.ensure();
+    if (!track.vst) {
+      engine.previewNote(track, pitch, velocity);
+      return;
+    }
+    try {
+      const wav = await renderVstNote(track.vst, pitch, velocity);
+      if (!this.vstReady) await engine.setProject(this.project);
+      await engine.playPreviewWav(track, bytesToBase64(wav));
+    } catch (error) {
+      this.status = error instanceof Error ? error.message : String(error);
+      this.render();
+    }
+  }
+
   private async togglePlay(): Promise<void> {
     await engine.ensure();
     if (this.playing) {
@@ -811,6 +1008,13 @@ class StudioApp {
       return;
     }
     engine.setMetronome(this.metronome);
+    try {
+      await this.prepareVst();
+    } catch (error) {
+      this.status = error instanceof Error ? error.message : String(error);
+      this.render();
+      return;
+    }
     await engine.play(this.project, this.position);
     this.playing = true;
     this.render();
@@ -916,6 +1120,13 @@ class StudioApp {
   }
 
   private async exportWav(): Promise<void> {
+    try {
+      await this.prepareVst();
+    } catch (error) {
+      this.status = error instanceof Error ? error.message : String(error);
+      this.render();
+      return;
+    }
     const bytes = await engine.bounce(this.project);
     await host.saveBytes(`${this.project.name || "mix"}.wav`, bytes, "audio/wav");
     this.status = this.tr("exported");
@@ -985,7 +1196,7 @@ class StudioApp {
   private noteOn(pitch: number, velocity: number): void {
     const track = this.project.tracks.find((item) => item.arm && item.type === "instrument") ?? this.track();
     if (!track || track.type !== "instrument") return;
-    void engine.ensure().then(() => engine.previewNote(track, pitch, velocity));
+    void this.preview(track, pitch, velocity);
     if (this.recording) this.held.set(pitch, { pitch, startTick: this.position, velocity });
   }
 

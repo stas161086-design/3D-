@@ -44,6 +44,7 @@ export function createTrack(type: TrackType, index: number, instrument: Instrume
     synth: { ...preset.synth },
     samplerRoot: 60,
     samplerWav: null,
+    vst: null,
     liveCells: [],
   };
 }
@@ -161,6 +162,15 @@ export function serializeProject(project: Project): string {
 export function parseProject(text: string): Project {
   const data = JSON.parse(text) as Project;
   if (!data || data.version !== 1 || !Array.isArray(data.tracks)) throw new Error("Invalid project");
+  for (const track of data.tracks) {
+    track.vst ??= null;
+    track.inserts ??= [];
+    for (const slot of track.inserts) slot.vst ??= null;
+  }
+  for (const aux of data.auxes ?? []) {
+    for (const slot of aux.inserts ?? []) slot.vst ??= null;
+  }
+  for (const slot of data.master?.inserts ?? []) slot.vst ??= null;
   return data;
 }
 
