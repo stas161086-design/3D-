@@ -5,7 +5,7 @@ import { playClick, playDrum, playRendered, playSampler, playSynth, type VoiceHa
 import { cycleWindows, displayTick, linearTick } from "../core/clock";
 import { channelLevel, graphKey } from "../core/mixPlan";
 import { normalizeEngineSettings } from "../core/settings";
-import { pruneVoices, voicesToSteal } from "../core/voicePool";
+import { pruneVoices, voicesSoundingAt, voicesToSteal } from "../core/voicePool";
 import { expandMidiNotes } from "../shared/midiFx";
 import { projectDuration, trackAudible } from "../shared/project";
 import { PPQ, secondsToTicks, ticksToSeconds } from "../shared/time";
@@ -33,6 +33,7 @@ export interface EngineStatus {
 
 interface ScheduledVoice {
   handle: VoiceHandle;
+  start: number;
   end: number;
 }
 
@@ -110,7 +111,7 @@ export class AudioEngine {
     const settings = normalizeEngineSettings(this.project?.engine);
     return {
       sampleRate: this.ctx?.sampleRate ?? settings.sampleRate,
-      voices: this.voices.length,
+      voices: voicesSoundingAt(this.voices, this.ctx?.currentTime ?? 0).length,
       polyphony: settings.polyphony,
       lookaheadMs: settings.lookaheadMs,
       rebuilds: this.rebuilds,
@@ -773,13 +774,14 @@ export class AudioEngine {
     if (ctx === this.ctx) {
       const limit = normalizeEngineSettings(this.project?.engine).polyphony;
       this.voices = pruneVoices(this.voices, ctx.currentTime);
-      const stolen = voicesToSteal(this.voices, limit);
-      for (const voice of stolen) voice.handle.stop(ctx.currentTime);
+      const stolen = voicesToSteal(this.voices, limit, when);
+      const stopAt = Math.max(ctx.currentTime, when);
+      for (const voice of stolen) voice.handle.stop(stopAt);
       if (stolen.length > 0) {
         const dropped = new Set(stolen);
         this.voices = this.voices.filter((voice) => !dropped.has(voice));
       }
-      this.voices.push({ handle, end: when + duration + 1 });
+      this.voices.push({ handle, start: when, end: when + duration + 1 });
     }
   }
 

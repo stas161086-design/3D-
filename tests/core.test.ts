@@ -25,6 +25,9 @@ describe("studio core", () => {
     expect(mixNeedsRebuild(key, project)).toBe(false);
     project.tracks[0].inserts.push({ id: "fx1", type: "eq", enabled: true, params: {} });
     expect(mixNeedsRebuild(key, project)).toBe(true);
+    const rateKey = graphKey(project);
+    project.engine.sampleRate = 48000;
+    expect(mixNeedsRebuild(rateKey, project)).toBe(false);
   });
 
   it("keeps scheduling across a cycle boundary", () => {
@@ -44,13 +47,19 @@ describe("studio core", () => {
     expect(core.redo()?.tempo).toBe(90);
   });
 
-  it("steals the voices that end first", () => {
+  it("steals only voices that overlap the new note", () => {
     const voices = [
-      { handle: { stop() { /* noop */ } }, end: 3 },
-      { handle: { stop() { /* noop */ } }, end: 1 },
-      { handle: { stop() { /* noop */ } }, end: 2 },
+      { handle: { stop() { /* noop */ } }, start: 0, end: 3 },
+      { handle: { stop() { /* noop */ } }, start: 0, end: 1 },
+      { handle: { stop() { /* noop */ } }, start: 0.2, end: 2 },
     ];
-    expect(voicesToSteal(voices, 2).map((voice) => voice.end)).toEqual([1, 2]);
+    expect(voicesToSteal(voices, 2, 0.4).map((voice) => voice.end)).toEqual([1, 2]);
+    const sequence = [
+      { handle: { stop() { /* noop */ } }, start: 0, end: 0.2 },
+      { handle: { stop() { /* noop */ } }, start: 0.2, end: 0.4 },
+      { handle: { stop() { /* noop */ } }, start: 0.4, end: 0.6 },
+    ];
+    expect(voicesToSteal(sequence, 2, 0.6)).toEqual([]);
     expect(normalizeEngineSettings({ sampleRate: 48000, polyphony: 100, lookaheadMs: 10 }).polyphony).toBe(64);
   });
 });

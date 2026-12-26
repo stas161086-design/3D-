@@ -1,5 +1,6 @@
 export interface PoolVoice<T> {
   handle: T;
+  start: number;
   end: number;
 }
 
@@ -7,9 +8,14 @@ export function pruneVoices<T extends { stop(when: number): void }>(voices: Pool
   return voices.filter((voice) => voice.end > now);
 }
 
-export function voicesToSteal<T extends { stop(when: number): void }>(voices: PoolVoice<T>[], limit: number): PoolVoice<T>[] {
+export function voicesSoundingAt<T extends { stop(when: number): void }>(voices: PoolVoice<T>[], at: number): PoolVoice<T>[] {
+  return voices.filter((voice) => voice.start <= at && voice.end > at);
+}
+
+export function voicesToSteal<T extends { stop(when: number): void }>(voices: PoolVoice<T>[], limit: number, at: number): PoolVoice<T>[] {
   const cap = Math.max(1, limit);
-  if (voices.length < cap) return [];
-  const ordered = [...voices].sort((a, b) => a.end - b.end);
-  return ordered.slice(0, voices.length - cap + 1);
+  const sounding = voicesSoundingAt(voices, at);
+  if (sounding.length < cap) return [];
+  const ordered = [...sounding].sort((a, b) => a.end - b.end || a.start - b.start);
+  return ordered.slice(0, sounding.length - cap + 1);
 }
