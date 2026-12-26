@@ -1,0 +1,14 @@
+appId: studio.argon.app
+productName: Argon Studio
+directories:
+  output: release
+files:
+  - dist/**
+  - dist-electron/**
+  - package.json
+win:
+  target:
+    - portable
+    - zip
+  artifactName: ArgonStudio-${version}-${arch}.${ext}
+  signAndEditExecutable: false

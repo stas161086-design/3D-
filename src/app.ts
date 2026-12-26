@@ -1,0 +1,1190 @@
+import { engine } from "./engine/audioEngine";
+import { host } from "./host";
+import { t, type MessageKey } from "./i18n";
+import { generateDrumPart, type DrumStyle } from "./shared/drumGen";
+import { History } from "./shared/history";
+import { uid } from "./shared/ids";
+import { encodeMidi, parseMidi } from "./shared/midiFile";
+import { INSTRUMENT_PRESETS, makeEffect, presetById } from "./shared/presets";
+import {
+  createDemoProject,
+  createEmptyProject,
+  createNote,
+  createRegion,
+  createTrack,
+  findRegion,
+  findTrack,
+  parseProject,
+  projectDuration,
+  serializeProject,
+} from "./shared/project";
+import { GRID, quantizeNotes } from "./shared/quantize";
+import { clamp, formatPosition, PPQ, secondsToTicks, ticksPerBar } from "./shared/time";
+import type { EffectType, Locale, NoteEvent, Project, Region, Track } from "./shared/types";
+import { base64ToBytes, bytesToBase64, decodeWav } from "./shared/wav";
+
+type EditorTab = "piano" | "steps" | "mixer" | "loops" | "audio" | "auto" | "drums";
+
+interface HeldNote {
+  pitch: number;
+  startTick: number;
+  velocity: number;
+}
+
+const PX_PER_BAR = 160;
+const KEYBOARD: Record<string, number> = {
+  a: 60, w: 61, s: 62, e: 63, d: 64, f: 65, t: 66, g: 67, y: 68, h: 69, u: 70, j: 71, k: 72,
+};
+
+export function mountApp(root: HTMLElement): void {
+  const app = new StudioApp(root);
+  app.start();
+}
+
+class StudioApp {
+  private project: Project = createDemoProject();
+  private history = new History();
+  private locale: Locale = "ru";
+  private selectedTrackId: string | null = this.project.tracks[0]?.id ?? null;
+  private selectedRegionId: string | null = this.project.tracks[0]?.regions[0]?.id ?? null;
+  private tab: EditorTab = "piano";
+  private playing = false;
+  private recording = false;
+  private metronome = false;
+  private countIn = true;
+  private position = 0;
+  private status = "";
+  private pianoScrollKey = "";
+  private held = new Map<number, HeldNote>();
+  private liveOn = new Map<string, string>();
+  private recordPerformance = false;
+  private performanceLog: { trackId: string; region: Region; start: number }[] = [];
+  private drumStyle: DrumStyle = "pop";
+  private drumComplexity = 0.45;
+  private drumLoudness = 0.7;
+  private raf = 0;
+
+  constructor(private root: HTMLElement) {}
+
+  start(): void {
+    this.bindKeys();
+    this.bindMidi();
+    this.render();
+    const loop = () => {
+      this.tick();
+      this.raf = requestAnimationFrame(loop);
+    };
+    this.raf = requestAnimationFrame(loop);
+    engine.onEnded = () => {
+      this.playing = false;
+      this.position = 0;
+      this.render();
+    };
+    void engine.setProject(this.project);
+  }
+
+  private tr(key: MessageKey): string {
+    return t(this.locale, key);
+  }
+
+  private track(): Track | undefined {
+    return findTrack(this.project, this.selectedTrackId);
+  }
+
+  private region(): Region | undefined {
+    return findRegion(this.project, this.selectedRegionId)?.region;
+  }
+
+  private commit(mutator: () => void): void {
+    this.history.snapshot(this.project);
+    mutator();
+    void engine.setProject(this.project);
+    this.render();
+  }
+
+  private tick(): void {
+    if (this.playing) this.position = engine.positionTicks(this.project);
+    const lcd = this.root.querySelector("[data-lcd]");
+    if (lcd) lcd.textContent = formatPosition(this.position, this.project.beatsPerBar);
+    this.drawTimeline();
+    if (this.tab === "piano") this.drawPiano();
+    if (this.tab === "audio") this.drawWave();
+    if (this.tab === "auto") this.drawAuto();
+    if (this.tab === "mixer") this.drawMeters();
+  }
+
+  private render(): void {
+    const track = this.track();
+    this.root.innerHTML = `
+      <div class="app">
+        <header class="transport">
+          <div class="brand">${this.tr("app")}</div>
+          <button data-act="new">${this.tr("newProject")}</button>
+          <button data-act="demo">${this.tr("demo")}</button>
+          <button data-act="open">${this.tr("open")}</button>
+          <button data-act="save">${this.tr("save")}</button>
+          <button data-act="import">${this.tr("import")}</button>
+          <button data-act="export">${this.tr("exportWav")}</button>
+          <button data-act="midi">${this.tr("exportMidi")}</button>
+          <button data-act="undo">${this.tr("undo")}</button>
+          <button data-act="redo">${this.tr("redo")}</button>
+          <button data-act="play" class="${this.playing ? "active" : "primary"}">${this.playing ? this.tr("stop") : this.tr("play")}</button>
+          <button data-act="record" class="${this.recording ? "danger" : ""}">${this.tr("record")}</button>
+          <div class="lcd" data-lcd>${formatPosition(this.position, this.project.beatsPerBar)}</div>
+          <label>${this.tr("tempo")} <input data-tempo type="number" min="40" max="220" value="${this.project.tempo}" style="width:64px"></label>
+          <button data-act="metro" class="${this.metronome ? "active" : ""}">${this.tr("metronome")}</button>
+          <button data-act="cycle" class="${this.project.cycle.enabled ? "active" : ""}">${this.tr("cycle")}</button>
+          <button data-act="count" class="${this.countIn ? "active" : ""}">${this.tr("countIn")}</button>
+          <div class="spacer"></div>
+          <span class="status">${this.status || this.tr("hint")}</span>
+          <button data-act="lang">${this.tr("language")}</button>
+        </header>
+        <div class="workspace">
+          <aside class="panel">
+            <h2>${this.tr("library")}</h2>
+            ${INSTRUMENT_PRESETS.map((preset) => `
+              <div class="preset" data-preset="${preset.id}">
+                ${this.locale === "ru" ? preset.nameRu : preset.nameEn}
+                <small>${preset.instrument}</small>
+              </div>`).join("")}
+            <div class="help">${this.tr("device")}<br>${this.tr("buffer")}<br>${this.tr("vstMissing")}</div>
+          </aside>
+          <section class="center">
+            <div class="tracks">
+              <div class="ruler">
+                <div class="mini" style="padding:4px 8px;gap:4px">
+                  <button data-act="add-inst">${this.tr("addInstrument")}</button>
+                  <button data-act="add-audio">${this.tr("addAudio")}</button>
+                  <button data-act="add-drums">${this.tr("addDrums")}</button>
+                </div>
+                <canvas class="timeline" data-ruler height="24"></canvas>
+              </div>
+              ${this.project.tracks.map((item) => this.trackRow(item)).join("")}
+            </div>
+            <div class="editor">
+              <div class="tabs">
+                ${this.tabButton("piano", "piano")}
+                ${this.tabButton("steps", "steps")}
+                ${this.tabButton("mixer", "mixer")}
+                ${this.tabButton("loops", "loops")}
+                ${this.tabButton("audio", "audioEdit")}
+                ${this.tabButton("auto", "auto")}
+                ${this.tabButton("drums", "drums")}
+              </div>
+              <div class="editor-body">${this.editorBody(track)}</div>
+            </div>
+          </section>
+          <aside class="panel right">
+            <h2>${this.tr("inspector")}</h2>
+            ${this.inspector(track)}
+          </aside>
+        </div>
+      </div>`;
+    this.bindUi();
+    this.drawTimeline();
+    if (this.tab === "piano") this.drawPiano();
+    if (this.tab === "audio") this.drawWave();
+    if (this.tab === "auto") this.drawAuto();
+  }
+
+  private tabButton(tab: EditorTab, key: MessageKey): string {
+    return `<button data-tab="${tab}" class="${this.tab === tab ? "active" : ""}">${this.tr(key)}</button>`;
+  }
+
+  private trackRow(track: Track): string {
+    return `
+      <div class="track-row">
+        <div class="track-head ${track.id === this.selectedTrackId ? "selected" : ""}" data-select-track="${track.id}" style="border-left:3px solid ${track.color}">
+          <div class="name">${track.name}</div>
+          <div class="mini">
+            <button data-mute="${track.id}" class="${track.mute ? "active" : ""}">${this.tr("mute")}</button>
+            <button data-solo="${track.id}" class="${track.solo ? "active" : ""}">${this.tr("solo")}</button>
+            <button data-arm="${track.id}" class="${track.arm ? "danger" : ""}">${this.tr("arm")}</button>
+          </div>
+        </div>
+        <div class="lane"><canvas class="timeline" data-lane="${track.id}" height="64"></canvas></div>
+      </div>`;
+  }
+
+  private editorBody(track: Track | undefined): string {
+    if (this.tab === "mixer") return this.mixerView();
+    if (this.tab === "loops") return this.loopsView();
+    if (this.tab === "steps") return this.stepsView(track);
+    if (this.tab === "drums") return this.drumsView();
+    if (this.tab === "audio") return `<canvas class="wave" data-wave height="220"></canvas>`;
+    if (this.tab === "auto") return `<canvas class="auto" data-auto height="220"></canvas><div class="help">${this.tr("auto")}: click to add volume points</div>`;
+    return `<canvas class="piano" data-piano height="260"></canvas>`;
+  }
+
+  private mixerView(): string {
+    const strips = this.project.tracks.map((track) => `
+      <div class="strip">
+        <strong>${track.name}</strong>
+        <div class="meter" data-meter="${track.id}"><span></span></div>
+        <label>${this.tr("volume")}<input data-vol="${track.id}" type="range" min="0" max="1.4" step="0.01" value="${track.volume}"></label>
+        <label>${this.tr("pan")}<input data-pan="${track.id}" type="range" min="-1" max="1" step="0.01" value="${track.pan}"></label>
+        <div class="mini">
+          <button data-mute="${track.id}" class="${track.mute ? "active" : ""}">M</button>
+          <button data-solo="${track.id}" class="${track.solo ? "active" : ""}">S</button>
+        </div>
+        <label>${this.tr("insert")}
+          <select data-fx="${track.id}">
+            <option value="">${this.tr("addFx")}</option>
+            ${["eq", "compressor", "reverb", "delay", "chorus", "distortion", "limiter"].map((fx) => `<option value="${fx}">${fx}</option>`).join("")}
+          </select>
+        </label>
+        <small>${track.inserts.map((fx) => fx.type).join(", ") || this.tr("empty")}</small>
+        <label>${this.tr("send")} 1<input data-send="${track.id}" data-aux="${this.project.auxes[0]?.id ?? ""}" type="range" min="0" max="1" step="0.01" value="${track.sends.find((s) => s.auxId === this.project.auxes[0]?.id)?.amount ?? 0}"></label>
+      </div>`).join("");
+    const aux = this.project.auxes.map((bus) => `
+      <div class="strip">
+        <strong>${bus.name}</strong>
+        <div class="meter" data-meter-aux="${bus.id}"><span></span></div>
+        <label>${this.tr("volume")}<input data-aux-vol="${bus.id}" type="range" min="0" max="1.4" step="0.01" value="${bus.volume}"></label>
+        <small>${bus.inserts.map((fx) => fx.type).join(", ")}</small>
+      </div>`).join("");
+    return `<div class="strip-row">${strips}${aux}
+      <div class="strip">
+        <strong>${this.tr("master")}</strong>
+        <div class="meter" data-meter-master><span></span></div>
+        <label>${this.tr("volume")}<input data-master type="range" min="0" max="1.4" step="0.01" value="${this.project.master.volume}"></label>
+        <button data-act="master-lim">Limiter</button>
+      </div>
+    </div>`;
+  }
+
+  private loopsView(): string {
+    const scenes = 4;
+    const header = `<div class="loop-row"><div></div>${Array.from({ length: scenes }, (_, i) => `<button class="scene-btn" data-scene="${i}">${this.tr("scene")} ${i + 1}</button>`).join("")}</div>`;
+    const rows = this.project.tracks.map((track) => {
+      const cells = Array.from({ length: scenes }, (_, scene) => {
+        const cell = track.liveCells.find((item) => item.scene === scene);
+        const on = this.liveOn.get(track.id) === cell?.id;
+        return `<div class="cell ${on ? "on" : ""}" data-cell-track="${track.id}" data-cell-scene="${scene}">${cell?.region?.name ?? this.tr("empty")}</div>`;
+      }).join("");
+      return `<div class="loop-row"><div>${track.name}</div>${cells}</div>`;
+    }).join("");
+    return `<div class="loops">${header}${rows}
+      <div class="mini" style="padding:4px">
+        <button data-act="capture-loops">${this.tr("launch")}</button>
+        <button data-act="rec-perf" class="${this.recordPerformance ? "active" : ""}">${this.tr("recordPerf")}</button>
+      </div>
+      <div class="help">Click a cell to copy the selected region into the grid, then launch it. Scene buttons start a column.</div>
+    </div>`;
+  }
+
+  private stepsView(track: Track | undefined): string {
+    const region = this.region();
+    if (!track || !region || track.type !== "instrument") return `<div class="help">${this.tr("noSelection")}</div>`;
+    const rows = track.instrument === "drums" ? [36, 38, 42, 46] : [60, 62, 64, 67];
+    const labels = track.instrument === "drums" ? ["Kick", "Snare", "Hat", "Open"] : ["C4", "D4", "E4", "G4"];
+    return `<div class="steps">${rows.map((pitch, row) => `
+      <div class="step-row"><div>${labels[row]}</div>
+        ${Array.from({ length: 16 }, (_, step) => {
+          const start = step * (PPQ / 4);
+          const on = region.notes.some((note) => note.pitch === pitch && Math.abs(note.start - start) < 20);
+          return `<div class="step ${on ? "on" : ""}" data-step="${step}" data-pitch="${pitch}"></div>`;
+        }).join("")}
+      </div>`).join("")}</div>`;
+  }
+
+  private drumsView(): string {
+    return `
+      <div class="field"><label>${this.tr("style")}</label>
+        <select data-drum-style>
+          ${["pop", "rock", "hiphop", "electronic"].map((style) => `<option value="${style}" ${this.drumStyle === style ? "selected" : ""}>${style}</option>`).join("")}
+        </select>
+      </div>
+      <div class="field"><label>${this.tr("complexity")} ${this.drumComplexity.toFixed(2)}</label><input data-drum-c type="range" min="0" max="1" step="0.01" value="${this.drumComplexity}"></div>
+      <div class="field"><label>${this.tr("loudness")} ${this.drumLoudness.toFixed(2)}</label><input data-drum-l type="range" min="0" max="1" step="0.01" value="${this.drumLoudness}"></div>
+      <div class="field"><button data-act="gen-drums">${this.tr("generate")}</button></div>
+      <div class="help">Creates an original drum part on the selected drum track. Edit it afterwards in the piano roll.</div>`;
+  }
+
+  private inspector(track: Track | undefined): string {
+    const region = this.region();
+    if (!track) return `<div class="help">${this.tr("noSelection")}</div>`;
+    return `
+      <div class="field"><label>${this.tr("track")}</label><input data-track-name value="${track.name}"></div>
+      <div class="field"><label>${this.tr("volume")}</label><input data-insp-vol type="range" min="0" max="1.4" step="0.01" value="${track.volume}"></div>
+      <div class="field"><label>${this.tr("pan")}</label><input data-insp-pan type="range" min="-1" max="1" step="0.01" value="${track.pan}"></div>
+      ${track.instrument === "sampler" ? `<div class="field"><button data-act="sample">${this.tr("loadSample")}</button></div>` : ""}
+      ${region ? `
+        <div class="field"><label>${this.tr("region")}</label><input data-region-name value="${region.name}"></div>
+        <div class="field"><label>${this.tr("start")}</label><input data-region-start type="number" value="${region.start}"></div>
+        <div class="field"><label>${this.tr("length")}</label><input data-region-length type="number" value="${region.length}"></div>
+        <div class="field"><label>${this.tr("loop")}</label><input data-region-loop type="number" min="1" max="16" value="${region.loopCount}"></div>
+        <div class="mini" style="padding:0 12px">
+          <button data-act="quantize">${this.tr("quantize")}</button>
+          <button data-act="split">${this.tr("split")}</button>
+          <button data-act="dup">${this.tr("duplicate")}</button>
+          <button data-act="del">${this.tr("remove")}</button>
+        </div>
+        ${region.audio ? `
+          <div class="field"><label>${this.tr("fadeIn")}</label><input data-fade-in type="number" step="0.01" value="${region.audio.fadeIn}"></div>
+          <div class="field"><label>${this.tr("fadeOut")}</label><input data-fade-out type="number" step="0.01" value="${region.audio.fadeOut}"></div>
+          <div class="field"><label>${this.tr("gain")}</label><input data-clip-gain type="number" step="0.05" value="${region.audio.gain}"></div>
+        ` : ""}
+      ` : `<div class="help">${this.tr("noSelection")}</div>`}
+    `;
+  }
+
+  private bindUi(): void {
+    this.root.querySelectorAll<HTMLElement>("[data-act]").forEach((el) => {
+      el.addEventListener("click", () => void this.onAction(el.dataset.act ?? ""));
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-tab]").forEach((el) => {
+      el.addEventListener("click", () => {
+        this.tab = el.dataset.tab as EditorTab;
+        this.render();
+      });
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-preset]").forEach((el) => {
+      el.addEventListener("click", () => this.applyPreset(el.dataset.preset ?? ""));
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-select-track]").forEach((el) => {
+      el.addEventListener("click", () => {
+        this.selectedTrackId = el.dataset.selectTrack ?? null;
+        const track = this.track();
+        this.selectedRegionId = track?.regions[0]?.id ?? null;
+        this.render();
+      });
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-mute]").forEach((el) => el.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.commit(() => { const track = findTrack(this.project, el.dataset.mute ?? null); if (track) track.mute = !track.mute; });
+    }));
+    this.root.querySelectorAll<HTMLElement>("[data-solo]").forEach((el) => el.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.commit(() => { const track = findTrack(this.project, el.dataset.solo ?? null); if (track) track.solo = !track.solo; });
+    }));
+    this.root.querySelectorAll<HTMLElement>("[data-arm]").forEach((el) => el.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.commit(() => { const track = findTrack(this.project, el.dataset.arm ?? null); if (track) track.arm = !track.arm; });
+    }));
+    this.root.querySelector<HTMLInputElement>("[data-tempo]")?.addEventListener("change", (event) => {
+      const value = Number((event.target as HTMLInputElement).value);
+      this.commit(() => { this.project.tempo = clamp(value, 40, 220); });
+    });
+    this.bindMixer();
+    this.bindInspector();
+    this.bindLanes();
+    this.bindPiano();
+    this.bindSteps();
+    this.bindLoops();
+    this.bindDrums();
+    this.bindAuto();
+  }
+
+  private bindMixer(): void {
+    this.root.querySelectorAll<HTMLInputElement>("[data-vol]").forEach((el) => el.addEventListener("input", () => {
+      const track = findTrack(this.project, el.dataset.vol ?? null);
+      if (track) { track.volume = Number(el.value); void engine.setProject(this.project); }
+    }));
+    this.root.querySelectorAll<HTMLInputElement>("[data-pan]").forEach((el) => el.addEventListener("input", () => {
+      const track = findTrack(this.project, el.dataset.pan ?? null);
+      if (track) { track.pan = Number(el.value); void engine.setProject(this.project); }
+    }));
+    this.root.querySelectorAll<HTMLSelectElement>("[data-fx]").forEach((el) => el.addEventListener("change", () => {
+      const track = findTrack(this.project, el.dataset.fx ?? null);
+      if (!track || !el.value || track.inserts.length >= 4) return;
+      this.commit(() => track.inserts.push(makeEffect(el.value as EffectType)));
+    }));
+    this.root.querySelectorAll<HTMLInputElement>("[data-send]").forEach((el) => el.addEventListener("input", () => {
+      const track = findTrack(this.project, el.dataset.send ?? null);
+      const auxId = el.dataset.aux ?? "";
+      if (!track) return;
+      const existing = track.sends.find((send) => send.auxId === auxId);
+      if (existing) existing.amount = Number(el.value);
+      else track.sends.push({ auxId, amount: Number(el.value) });
+      void engine.setProject(this.project);
+    }));
+    this.root.querySelectorAll<HTMLInputElement>("[data-aux-vol]").forEach((el) => el.addEventListener("input", () => {
+      const aux = this.project.auxes.find((item) => item.id === el.dataset.auxVol);
+      if (aux) { aux.volume = Number(el.value); void engine.setProject(this.project); }
+    }));
+    this.root.querySelector<HTMLInputElement>("[data-master]")?.addEventListener("input", (event) => {
+      this.project.master.volume = Number((event.target as HTMLInputElement).value);
+      void engine.setProject(this.project);
+    });
+  }
+
+  private bindInspector(): void {
+    const track = this.track();
+    const region = this.region();
+    this.root.querySelector<HTMLInputElement>("[data-track-name]")?.addEventListener("change", (event) => {
+      if (track) this.commit(() => { track.name = (event.target as HTMLInputElement).value; });
+    });
+    this.root.querySelector<HTMLInputElement>("[data-insp-vol]")?.addEventListener("input", (event) => {
+      if (track) { track.volume = Number((event.target as HTMLInputElement).value); void engine.setProject(this.project); }
+    });
+    this.root.querySelector<HTMLInputElement>("[data-insp-pan]")?.addEventListener("input", (event) => {
+      if (track) { track.pan = Number((event.target as HTMLInputElement).value); void engine.setProject(this.project); }
+    });
+    if (!region) return;
+    this.root.querySelector<HTMLInputElement>("[data-region-name]")?.addEventListener("change", (event) => {
+      this.commit(() => { region.name = (event.target as HTMLInputElement).value; });
+    });
+    this.root.querySelector<HTMLInputElement>("[data-region-start]")?.addEventListener("change", (event) => {
+      this.commit(() => { region.start = Math.max(0, Number((event.target as HTMLInputElement).value)); });
+    });
+    this.root.querySelector<HTMLInputElement>("[data-region-length]")?.addEventListener("change", (event) => {
+      this.commit(() => { region.length = Math.max(PPQ / 4, Number((event.target as HTMLInputElement).value)); });
+    });
+    this.root.querySelector<HTMLInputElement>("[data-region-loop]")?.addEventListener("change", (event) => {
+      this.commit(() => { region.loopCount = clamp(Number((event.target as HTMLInputElement).value), 1, 16); });
+    });
+    this.root.querySelector<HTMLInputElement>("[data-fade-in]")?.addEventListener("change", (event) => {
+      if (region.audio) this.commit(() => { region.audio!.fadeIn = Math.max(0, Number((event.target as HTMLInputElement).value)); });
+    });
+    this.root.querySelector<HTMLInputElement>("[data-fade-out]")?.addEventListener("change", (event) => {
+      if (region.audio) this.commit(() => { region.audio!.fadeOut = Math.max(0, Number((event.target as HTMLInputElement).value)); });
+    });
+    this.root.querySelector<HTMLInputElement>("[data-clip-gain]")?.addEventListener("change", (event) => {
+      if (region.audio) this.commit(() => { region.audio!.gain = Math.max(0, Number((event.target as HTMLInputElement).value)); });
+    });
+  }
+
+  private xToTick(x: number, width: number): number {
+    const bars = Math.max(8, projectDuration(this.project) / ticksPerBar(this.project.beatsPerBar));
+    return (x / width) * bars * ticksPerBar(this.project.beatsPerBar);
+  }
+
+  private bindLanes(): void {
+    this.root.querySelectorAll<HTMLCanvasElement>("[data-lane]").forEach((canvas) => {
+      canvas.addEventListener("pointerdown", (event) => {
+        const track = findTrack(this.project, canvas.dataset.lane ?? null);
+        if (!track) return;
+        this.selectedTrackId = track.id;
+        const rect = canvas.getBoundingClientRect();
+        const tick = this.xToTick(event.clientX - rect.left, rect.width);
+        const hit = [...track.regions].reverse().find((region) => tick >= region.start && tick <= region.start + region.length * region.loopCount);
+        if (hit) {
+          this.selectedRegionId = hit.id;
+          const startX = event.clientX;
+          const origin = hit.start;
+          const move = (ev: PointerEvent) => {
+            const dt = this.xToTick(ev.clientX - rect.left, rect.width) - this.xToTick(startX - rect.left, rect.width);
+            hit.start = Math.max(0, Math.round(origin + dt));
+            this.drawTimeline();
+          };
+          const up = () => {
+            window.removeEventListener("pointermove", move);
+            window.removeEventListener("pointerup", up);
+            this.history.snapshot(this.project);
+            void engine.setProject(this.project);
+            this.render();
+          };
+          window.addEventListener("pointermove", move);
+          window.addEventListener("pointerup", up);
+        } else if (track.type === "instrument") {
+          this.commit(() => {
+            const region = createRegion({ name: track.name, start: Math.round(tick / (PPQ / 4)) * (PPQ / 4), length: ticksPerBar(), color: track.color });
+            track.regions.push(region);
+            this.selectedRegionId = region.id;
+          });
+        } else {
+          this.position = tick;
+          this.render();
+        }
+      });
+    });
+    this.root.querySelector<HTMLCanvasElement>("[data-ruler]")?.addEventListener("pointerdown", (event) => {
+      const canvas = event.currentTarget as HTMLCanvasElement;
+      const rect = canvas.getBoundingClientRect();
+      this.position = Math.max(0, this.xToTick(event.clientX - rect.left, rect.width));
+      if (this.playing) engine.seek(this.position);
+      this.drawTimeline();
+    });
+  }
+
+  private bindPiano(): void {
+    const canvas = this.root.querySelector<HTMLCanvasElement>("[data-piano]");
+    const region = this.region();
+    if (!canvas || !region) return;
+    canvas.addEventListener("pointerdown", (event) => {
+      const rect = canvas.getBoundingClientRect();
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+      if (x < 36) {
+        const pitch = 84 - Math.floor((y / rect.height) * 60);
+        const track = this.track();
+        if (track) engine.previewNote(track, pitch);
+        return;
+      }
+      const pitch = 84 - Math.floor((y / rect.height) * 60);
+      const tick = ((x - 36) / (rect.width - 36)) * region.length;
+      const hit = region.notes.find((note) => note.pitch === pitch && tick >= note.start && tick <= note.start + note.length);
+      if (hit && event.shiftKey) {
+        this.commit(() => { region.notes = region.notes.filter((note) => note.id !== hit.id); });
+        return;
+      }
+      if (hit) {
+        const origin = hit.start;
+        const startX = event.clientX;
+        const move = (ev: PointerEvent) => {
+          const dt = ((ev.clientX - startX) / (rect.width - 36)) * region.length;
+          hit.start = clamp(Math.round(origin + dt), 0, region.length - 20);
+          this.drawPiano();
+        };
+        const up = () => {
+          window.removeEventListener("pointermove", move);
+          window.removeEventListener("pointerup", up);
+          void engine.setProject(this.project);
+        };
+        window.addEventListener("pointermove", move);
+        window.addEventListener("pointerup", up);
+        return;
+      }
+      this.commit(() => {
+        region.notes.push(createNote(pitch, Math.round(tick / GRID.sixteenth) * GRID.sixteenth, GRID.sixteenth, 100));
+      });
+    });
+  }
+
+  private bindSteps(): void {
+    this.root.querySelectorAll<HTMLElement>("[data-step]").forEach((el) => el.addEventListener("click", () => {
+      const region = this.region();
+      if (!region) return;
+      const step = Number(el.dataset.step);
+      const pitch = Number(el.dataset.pitch);
+      const start = step * (PPQ / 4);
+      this.commit(() => {
+        const existing = region.notes.find((note) => note.pitch === pitch && Math.abs(note.start - start) < 20);
+        if (existing) region.notes = region.notes.filter((note) => note.id !== existing.id);
+        else region.notes.push(createNote(pitch, start, PPQ / 8, 104));
+      });
+    }));
+  }
+
+  private bindLoops(): void {
+    this.root.querySelectorAll<HTMLElement>("[data-cell-track]").forEach((el) => el.addEventListener("click", () => {
+      const track = findTrack(this.project, el.dataset.cellTrack ?? null);
+      const scene = Number(el.dataset.cellScene);
+      const selected = this.region();
+      if (!track) return;
+      let cell = track.liveCells.find((item) => item.scene === scene);
+      if (!cell) {
+        cell = { id: uid("cell"), scene, region: null };
+        track.liveCells.push(cell);
+      }
+      if (!cell.region && selected) cell.region = structuredClone(selected);
+      if (!cell.region) return;
+      if (this.liveOn.get(track.id) === cell.id) {
+        engine.stopLive(track.id);
+        this.liveOn.delete(track.id);
+      } else {
+        engine.launchLive(track, cell.region, this.project);
+        this.liveOn.set(track.id, cell.id);
+        if (this.recordPerformance) this.performanceLog.push({ trackId: track.id, region: cell.region, start: this.position });
+        if (!this.playing) void this.togglePlay();
+      }
+      this.render();
+    }));
+    this.root.querySelectorAll<HTMLElement>("[data-scene]").forEach((el) => el.addEventListener("click", () => {
+      const scene = Number(el.dataset.scene);
+      for (const track of this.project.tracks) {
+        const cell = track.liveCells.find((item) => item.scene === scene && item.region);
+        if (cell?.region) {
+          engine.launchLive(track, cell.region, this.project);
+          this.liveOn.set(track.id, cell.id);
+          if (this.recordPerformance) this.performanceLog.push({ trackId: track.id, region: cell.region, start: this.position });
+        }
+      }
+      if (!this.playing) void this.togglePlay();
+      this.render();
+    }));
+  }
+
+  private bindDrums(): void {
+    this.root.querySelector<HTMLSelectElement>("[data-drum-style]")?.addEventListener("change", (event) => {
+      this.drumStyle = (event.target as HTMLSelectElement).value as DrumStyle;
+    });
+    this.root.querySelector<HTMLInputElement>("[data-drum-c]")?.addEventListener("input", (event) => {
+      this.drumComplexity = Number((event.target as HTMLInputElement).value);
+    });
+    this.root.querySelector<HTMLInputElement>("[data-drum-l]")?.addEventListener("input", (event) => {
+      this.drumLoudness = Number((event.target as HTMLInputElement).value);
+    });
+  }
+
+  private bindAuto(): void {
+    const canvas = this.root.querySelector<HTMLCanvasElement>("[data-auto]");
+    const track = this.track();
+    if (!canvas || !track) return;
+    canvas.addEventListener("pointerdown", (event) => {
+      const rect = canvas.getBoundingClientRect();
+      const tick = Math.round(this.xToTick(event.clientX - rect.left, rect.width));
+      const value = clamp(1.2 * (1 - (event.clientY - rect.top) / rect.height), 0, 1.4);
+      this.commit(() => {
+        track.automationVolume.push({ tick, value });
+        track.automationVolume.sort((a, b) => a.tick - b.tick);
+      });
+    });
+  }
+
+  private async onAction(action: string): Promise<void> {
+    if (action === "new") {
+      this.project = createEmptyProject();
+      this.selectedTrackId = null;
+      this.selectedRegionId = null;
+      this.history.clear();
+      this.position = 0;
+      void engine.setProject(this.project);
+      this.render();
+    } else if (action === "demo") {
+      this.project = createDemoProject();
+      this.selectedTrackId = this.project.tracks[0]?.id ?? null;
+      this.selectedRegionId = this.project.tracks[0]?.regions[0]?.id ?? null;
+      this.history.clear();
+      void engine.setProject(this.project);
+      this.render();
+    } else if (action === "save") {
+      await host.saveProject(this.project.name, serializeProject(this.project));
+      this.status = this.tr("saved");
+      this.render();
+    } else if (action === "open") {
+      const text = await host.openProject();
+      if (!text) return;
+      this.project = parseProject(text);
+      this.selectedTrackId = this.project.tracks[0]?.id ?? null;
+      this.selectedRegionId = this.project.tracks[0]?.regions[0]?.id ?? null;
+      this.status = this.tr("opened");
+      void engine.setProject(this.project);
+      this.render();
+    } else if (action === "import") await this.importFile();
+    else if (action === "export") await this.exportWav();
+    else if (action === "midi") await this.exportMidi();
+    else if (action === "undo") {
+      const prev = this.history.undo(this.project);
+      if (prev) { this.project = prev; void engine.setProject(this.project); this.render(); }
+    } else if (action === "redo") {
+      const next = this.history.redo(this.project);
+      if (next) { this.project = next; void engine.setProject(this.project); this.render(); }
+    } else if (action === "play") await this.togglePlay();
+    else if (action === "record") await this.toggleRecord();
+    else if (action === "metro") { this.metronome = !this.metronome; engine.setMetronome(this.metronome); this.render(); }
+    else if (action === "cycle") { this.project.cycle.enabled = !this.project.cycle.enabled; this.render(); }
+    else if (action === "count") { this.countIn = !this.countIn; this.render(); }
+    else if (action === "lang") { this.locale = this.locale === "ru" ? "en" : "ru"; this.render(); }
+    else if (action === "add-inst") this.addTrack("instrument", "synth");
+    else if (action === "add-audio") this.addTrack("audio", "sampler");
+    else if (action === "add-drums") this.addTrack("instrument", "drums");
+    else if (action === "quantize") {
+      const region = this.region();
+      if (region) this.commit(() => { region.notes = quantizeNotes(region.notes, GRID.sixteenth); });
+    } else if (action === "split") this.splitRegion();
+    else if (action === "dup") this.duplicateRegion();
+    else if (action === "del") this.deleteRegion();
+    else if (action === "gen-drums") this.generateDrums();
+    else if (action === "sample") await this.loadSample();
+    else if (action === "master-lim") this.commit(() => {
+      if (!this.project.master.inserts.some((fx) => fx.type === "limiter")) this.project.master.inserts.push(makeEffect("limiter"));
+    });
+    else if (action === "rec-perf") {
+      this.recordPerformance = !this.recordPerformance;
+      if (!this.recordPerformance) this.commitPerformance();
+      this.render();
+    } else if (action === "capture-loops") {
+      for (const track of this.project.tracks) {
+        const region = track.regions[0];
+        if (!region) continue;
+        if (!track.liveCells.some((cell) => cell.scene === 0)) {
+          track.liveCells.push({ id: uid("cell"), scene: 0, region: structuredClone(region) });
+        }
+      }
+      this.render();
+    }
+  }
+
+  private addTrack(type: Track["type"], instrument: Track["instrument"]): void {
+    this.commit(() => {
+      const track = createTrack(type, this.project.tracks.length, instrument);
+      if (instrument === "drums") {
+        track.presetId = "kit-studio";
+        track.name = this.locale === "ru" ? "Барабаны" : "Drums";
+      }
+      this.project.tracks.push(track);
+      this.selectedTrackId = track.id;
+    });
+  }
+
+  private applyPreset(id: string): void {
+    const track = this.track();
+    const preset = presetById(id);
+    if (!track || track.type !== "instrument") return;
+    this.commit(() => {
+      track.presetId = preset.id;
+      track.instrument = preset.instrument;
+      track.synth = { ...preset.synth };
+    });
+  }
+
+  private splitRegion(): void {
+    const found = findRegion(this.project, this.selectedRegionId);
+    if (!found) return;
+    const { track, region } = found;
+    const cut = this.position - region.start;
+    if (cut <= 0 || cut >= region.length) return;
+    this.commit(() => {
+      const right = createRegion({
+        name: region.name,
+        start: region.start + cut,
+        length: region.length - cut,
+        color: region.color,
+        notes: region.notes.filter((note) => note.start >= cut).map((note) => ({ ...note, id: uid("note"), start: note.start - cut })),
+        audio: region.audio ? { ...region.audio, offset: region.audio.offset + cut / PPQ * (60 / this.project.tempo) } : null,
+      });
+      region.length = cut;
+      region.notes = region.notes.filter((note) => note.start < cut);
+      track.regions.push(right);
+    });
+  }
+
+  private duplicateRegion(): void {
+    const found = findRegion(this.project, this.selectedRegionId);
+    if (!found) return;
+    this.commit(() => {
+      const copy = structuredClone(found.region);
+      copy.id = uid("reg");
+      copy.start += found.region.length * found.region.loopCount;
+      copy.notes = copy.notes.map((note) => ({ ...note, id: uid("note") }));
+      found.track.regions.push(copy);
+      this.selectedRegionId = copy.id;
+    });
+  }
+
+  private deleteRegion(): void {
+    const found = findRegion(this.project, this.selectedRegionId);
+    if (!found) return;
+    this.commit(() => {
+      found.track.regions = found.track.regions.filter((region) => region.id !== found.region.id);
+      this.selectedRegionId = found.track.regions[0]?.id ?? null;
+    });
+  }
+
+  private generateDrums(): void {
+    let track = this.track();
+    this.commit(() => {
+      if (!track || track.instrument !== "drums") {
+        track = createTrack("instrument", this.project.tracks.length, "drums");
+        track.name = this.locale === "ru" ? "Барабаны" : "Drums";
+        track.presetId = "kit-studio";
+        this.project.tracks.push(track);
+        this.selectedTrackId = track.id;
+      }
+      const notes = generateDrumPart({
+        style: this.drumStyle,
+        complexity: this.drumComplexity,
+        loudness: this.drumLoudness,
+        bars: 4,
+        beatsPerBar: this.project.beatsPerBar,
+      });
+      const region = createRegion({ name: "Groove", start: 0, length: ticksPerBar() * 4, notes, color: track.color });
+      track.regions.push(region);
+      this.selectedRegionId = region.id;
+      this.tab = "piano";
+    });
+  }
+
+  private commitPerformance(): void {
+    if (this.performanceLog.length === 0) return;
+    this.commit(() => {
+      for (const item of this.performanceLog) {
+        const track = findTrack(this.project, item.trackId);
+        if (!track) continue;
+        const copy = structuredClone(item.region);
+        copy.id = uid("reg");
+        copy.start = Math.max(0, Math.round(item.start));
+        track.regions.push(copy);
+      }
+      this.performanceLog = [];
+    });
+  }
+
+  private async togglePlay(): Promise<void> {
+    await engine.ensure();
+    if (this.playing) {
+      engine.stop();
+      this.playing = false;
+      this.render();
+      return;
+    }
+    engine.setMetronome(this.metronome);
+    await engine.play(this.project, this.position);
+    this.playing = true;
+    this.render();
+  }
+
+  private async toggleRecord(): Promise<void> {
+    if (this.recording) {
+      this.recording = false;
+      const armed = this.project.tracks.find((track) => track.arm && track.type === "audio");
+      if (armed) {
+        const recorded = await engine.stopAudioRecord();
+        if (recorded) {
+          this.commit(() => {
+            const length = Math.max(PPQ, secondsToTicks(recorded.duration, this.project.tempo));
+            const region = createRegion({
+              name: "Take",
+              start: engine.getRecordStartTick(),
+              length,
+              color: armed.color,
+              audio: {
+                name: "Take",
+                sampleRate: recorded.sampleRate,
+                channels: 2,
+                wavBase64: recorded.wavBase64,
+                offset: 0,
+                fadeIn: 0.01,
+                fadeOut: 0.02,
+                gain: 1,
+              },
+            });
+            armed.regions.push(region);
+            this.selectedRegionId = region.id;
+          });
+        }
+      }
+      this.render();
+      return;
+    }
+    const armedAudio = this.project.tracks.find((track) => track.arm && track.type === "audio");
+    const armedMidi = this.project.tracks.find((track) => track.arm && track.type === "instrument") ?? this.track();
+    if (armedMidi && armedMidi.type === "instrument" && !armedMidi.arm) armedMidi.arm = true;
+    try {
+      if (armedAudio) await engine.startAudioRecord();
+    } catch {
+      this.status = this.tr("micDenied");
+    }
+    if (this.countIn) {
+      this.metronome = true;
+      engine.setMetronome(true);
+    }
+    if (!this.playing) await this.togglePlay();
+    this.recording = true;
+    this.render();
+  }
+
+  private async importFile(): Promise<void> {
+    const file = await host.pickFile(".wav,.mid,.midi,audio/wav,audio/midi");
+    if (!file) return;
+    if (file.name.toLowerCase().endsWith(".mid") || file.name.toLowerCase().endsWith(".midi")) {
+      const parsed = parseMidi(file.bytes);
+      this.commit(() => {
+        this.project.tempo = parsed.tempo;
+        const track = createTrack("instrument", this.project.tracks.length, "synth");
+        track.name = file.name;
+        const end = parsed.notes.reduce((max, note) => Math.max(max, note.start + note.length), ticksPerBar());
+        const region = createRegion({ name: file.name, start: 0, length: end, notes: parsed.notes, color: track.color });
+        track.regions.push(region);
+        this.project.tracks.push(track);
+        this.selectedTrackId = track.id;
+        this.selectedRegionId = region.id;
+      });
+    } else {
+      const pcm = decodeWav(file.bytes);
+      const wav = file.bytes;
+      this.commit(() => {
+        const track = createTrack("audio", this.project.tracks.length);
+        track.name = file.name;
+        const duration = (pcm.samples[0]?.length ?? 0) / pcm.sampleRate;
+        const region = createRegion({
+          name: file.name,
+          start: 0,
+          length: Math.max(PPQ, secondsToTicks(duration, this.project.tempo)),
+          color: track.color,
+          audio: {
+            name: file.name,
+            sampleRate: pcm.sampleRate,
+            channels: pcm.channels,
+            wavBase64: bytesToBase64(wav),
+            offset: 0,
+            fadeIn: 0,
+            fadeOut: 0,
+            gain: 1,
+          },
+        });
+        track.regions.push(region);
+        this.project.tracks.push(track);
+        this.selectedTrackId = track.id;
+        this.selectedRegionId = region.id;
+      });
+    }
+    this.status = this.tr("imported");
+    this.render();
+  }
+
+  private async exportWav(): Promise<void> {
+    const bytes = await engine.bounce(this.project);
+    await host.saveBytes(`${this.project.name || "mix"}.wav`, bytes, "audio/wav");
+    this.status = this.tr("exported");
+    this.render();
+  }
+
+  private async exportMidi(): Promise<void> {
+    const notes: NoteEvent[] = [];
+    for (const track of this.project.tracks) {
+      for (const region of track.regions) {
+        for (const note of region.notes) notes.push({ ...note, start: note.start + region.start });
+      }
+    }
+    await host.saveBytes(`${this.project.name || "song"}.mid`, encodeMidi(notes, this.project.tempo), "audio/midi");
+  }
+
+  private async loadSample(): Promise<void> {
+    const track = this.track();
+    const file = await host.pickFile(".wav,audio/wav");
+    if (!track || !file) return;
+    this.commit(() => {
+      track.instrument = "sampler";
+      track.samplerWav = bytesToBase64(file.bytes);
+    });
+  }
+
+  private bindKeys(): void {
+    window.addEventListener("keydown", (event) => {
+      const target = event.target as HTMLElement;
+      if (target.tagName === "INPUT" || target.tagName === "SELECT" || target.tagName === "TEXTAREA") return;
+      if (event.code === "Space") { event.preventDefault(); void this.togglePlay(); }
+      else if (event.key === "r" || event.key === "R" || event.key === "к" || event.key === "К") void this.toggleRecord();
+      else if (event.key === "x" || event.key === "X" || event.key === "ч" || event.key === "Ч") { this.tab = "mixer"; this.render(); }
+      else if (event.key === "p" || event.key === "P" || event.key === "з" || event.key === "З") { this.tab = "piano"; this.render(); }
+      else if (event.key === "c" || event.key === "C" || event.key === "с" || event.key === "С") { this.project.cycle.enabled = !this.project.cycle.enabled; this.render(); }
+      else if (event.key === "k" || event.key === "K" || event.key === "л" || event.key === "Л") { this.metronome = !this.metronome; engine.setMetronome(this.metronome); this.render(); }
+      else if (event.key === "m" || event.key === "M") { const track = this.track(); if (track) this.commit(() => { track.mute = !track.mute; }); }
+      else if (event.key === "s" && !event.ctrlKey && !event.metaKey) { const track = this.track(); if (track) this.commit(() => { track.solo = !track.solo; }); }
+      else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") { event.preventDefault(); void this.onAction(event.shiftKey ? "redo" : "undo"); }
+      else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") { event.preventDefault(); void this.onAction("save"); }
+      else if (event.key === "Delete" || event.key === "Backspace") this.deleteRegion();
+      else if (KEYBOARD[event.key.toLowerCase()] != null && !event.repeat) this.noteOn(KEYBOARD[event.key.toLowerCase()], 100);
+    });
+    window.addEventListener("keyup", (event) => {
+      const pitch = KEYBOARD[event.key.toLowerCase()];
+      if (pitch != null) this.noteOff(pitch);
+    });
+  }
+
+  private bindMidi(): void {
+    if (!navigator.requestMIDIAccess) return;
+    void navigator.requestMIDIAccess().then((access) => {
+      access.inputs.forEach((input) => {
+        input.onmidimessage = (event) => {
+          const data = event.data;
+          if (!data) return;
+          const status = data[0] & 0xf0;
+          if (status === 0x90 && data[2] > 0) this.noteOn(data[1], data[2]);
+          if (status === 0x80 || (status === 0x90 && data[2] === 0)) this.noteOff(data[1]);
+        };
+      });
+    }).catch(() => {
+      /* MIDI is optional; recording still works from the computer keyboard. */
+    });
+  }
+
+  private noteOn(pitch: number, velocity: number): void {
+    const track = this.project.tracks.find((item) => item.arm && item.type === "instrument") ?? this.track();
+    if (!track || track.type !== "instrument") return;
+    void engine.ensure().then(() => engine.previewNote(track, pitch, velocity));
+    if (this.recording) this.held.set(pitch, { pitch, startTick: this.position, velocity });
+  }
+
+  private noteOff(pitch: number): void {
+    const held = this.held.get(pitch);
+    if (!held || !this.recording) return;
+    this.held.delete(pitch);
+    const track = this.project.tracks.find((item) => item.arm && item.type === "instrument");
+    if (!track) return;
+    let region = track.regions.find((item) => this.position >= item.start && this.position <= item.start + item.length) ?? track.regions[track.regions.length - 1];
+    if (!region) {
+      region = createRegion({ name: "MIDI", start: Math.floor(held.startTick / ticksPerBar()) * ticksPerBar(), length: ticksPerBar() * 4, color: track.color });
+      track.regions.push(region);
+    }
+    let start = held.startTick - region.start;
+    let length = Math.max(GRID.sixteenth, this.position - held.startTick);
+    if (this.project.cycle.enabled) {
+      const cycleLen = this.project.cycle.end - this.project.cycle.start;
+      start = ((held.startTick - this.project.cycle.start) % cycleLen + cycleLen) % cycleLen;
+      region.start = this.project.cycle.start;
+      region.length = cycleLen;
+    }
+    region.notes.push(createNote(pitch, Math.max(0, start), length, held.velocity));
+    this.selectedRegionId = region.id;
+    void engine.setProject(this.project);
+    this.drawPiano();
+  }
+
+  private sizeCanvas(canvas: HTMLCanvasElement): CanvasRenderingContext2D | null {
+    const width = Math.max(1, Math.floor(canvas.clientWidth * devicePixelRatio));
+    const height = Math.max(1, Math.floor(canvas.clientHeight * devicePixelRatio));
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+    return ctx;
+  }
+
+  private drawTimeline(): void {
+    const duration = Math.max(projectDuration(this.project), ticksPerBar() * 8);
+    const paint = (canvas: HTMLCanvasElement, track?: Track) => {
+      const ctx = this.sizeCanvas(canvas);
+      if (!ctx) return;
+      const width = canvas.clientWidth;
+      const height = canvas.clientHeight;
+      ctx.clearRect(0, 0, width, height);
+      const bars = duration / ticksPerBar(this.project.beatsPerBar);
+      ctx.strokeStyle = "#2a3140";
+      for (let bar = 0; bar <= bars; bar++) {
+        const x = (bar / bars) * width;
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, height);
+        ctx.stroke();
+        if (!track) {
+          ctx.fillStyle = "#9aa3b2";
+          ctx.font = "11px sans-serif";
+          ctx.fillText(String(bar + 1), x + 4, 16);
+        }
+      }
+      if (this.project.cycle.enabled) {
+        const x1 = (this.project.cycle.start / duration) * width;
+        const x2 = (this.project.cycle.end / duration) * width;
+        ctx.fillStyle = "rgba(224,160,69,0.12)";
+        ctx.fillRect(x1, 0, x2 - x1, height);
+      }
+      if (track) {
+        for (const region of track.regions) {
+          const x = (region.start / duration) * width;
+          const w = ((region.length * region.loopCount) / duration) * width;
+          ctx.fillStyle = region.id === this.selectedRegionId ? "#f0c27a" : track.color;
+          ctx.globalAlpha = 0.9;
+          ctx.fillRect(x + 1, 10, Math.max(4, w - 2), height - 20);
+          ctx.globalAlpha = 1;
+          ctx.fillStyle = "#101216";
+          ctx.font = "12px sans-serif";
+          ctx.fillText(region.name, x + 6, height / 2 + 4);
+        }
+      }
+      const playX = (this.position / duration) * width;
+      ctx.strokeStyle = "#f2f2f2";
+      ctx.beginPath();
+      ctx.moveTo(playX, 0);
+      ctx.lineTo(playX, height);
+      ctx.stroke();
+    };
+    const ruler = this.root.querySelector<HTMLCanvasElement>("[data-ruler]");
+    if (ruler) paint(ruler);
+    this.root.querySelectorAll<HTMLCanvasElement>("[data-lane]").forEach((canvas) => {
+      paint(canvas, findTrack(this.project, canvas.dataset.lane ?? null));
+    });
+  }
+
+  private drawPiano(): void {
+    const canvas = this.root.querySelector<HTMLCanvasElement>("[data-piano]");
+    const region = this.region();
+    const ctx = canvas ? this.sizeCanvas(canvas) : null;
+    if (!canvas || !ctx || !region) return;
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    ctx.clearRect(0, 0, width, height);
+    const rows = 60;
+    const topPitch = 84;
+    for (let i = 0; i < rows; i++) {
+      const y = (i / rows) * height;
+      const pitch = topPitch - i;
+      ctx.fillStyle = [1, 3, 6, 8, 10].includes(pitch % 12) ? "#171b22" : "#1e2430";
+      ctx.fillRect(0, y, width, height / rows);
+      if (pitch % 12 === 0) {
+        ctx.fillStyle = "#8b93a3";
+        ctx.font = "10px sans-serif";
+        ctx.fillText(`C${Math.floor(pitch / 12) - 1}`, 4, y + 10);
+      }
+    }
+    for (const note of region.notes) {
+      const row = topPitch - note.pitch;
+      if (row < 0 || row >= rows) continue;
+      const x = 36 + (note.start / region.length) * (width - 36);
+      const w = Math.max(4, (note.length / region.length) * (width - 36));
+      const y = (row / rows) * height + 1;
+      ctx.fillStyle = `rgba(224,160,69,${0.45 + note.velocity / 255})`;
+      ctx.fillRect(x, y, w, Math.max(3, height / rows - 2));
+    }
+    const scrollKey = `${this.selectedRegionId}:${region.notes.length}`;
+    if (region.notes.length > 0 && this.pianoScrollKey !== scrollKey) {
+      this.pianoScrollKey = scrollKey;
+      const pitches = region.notes.map((note) => note.pitch).sort((a, b) => a - b);
+      const median = pitches[Math.floor(pitches.length / 2)];
+      const row = topPitch - median;
+      const body = canvas.parentElement;
+      if (body) body.scrollTop = Math.max(0, (row / rows) * canvas.clientHeight - body.clientHeight / 2);
+    }
+  }
+
+  private drawWave(): void {
+    const canvas = this.root.querySelector<HTMLCanvasElement>("[data-wave]");
+    const region = this.region();
+    const ctx = canvas ? this.sizeCanvas(canvas) : null;
+    if (!canvas || !ctx) return;
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    ctx.clearRect(0, 0, width, height);
+    ctx.fillStyle = "#141820";
+    ctx.fillRect(0, 0, width, height);
+    if (!region?.audio) {
+      ctx.fillStyle = "#9aa3b2";
+      ctx.fillText(this.tr("noSelection"), 12, 24);
+      return;
+    }
+    const pcm = decodeWav(base64ToBytes(region.audio.wavBase64));
+    const data = pcm.samples[0];
+    ctx.strokeStyle = "#7eb6ff";
+    ctx.beginPath();
+    for (let x = 0; x < width; x++) {
+      const index = Math.floor((x / width) * data.length);
+      const sample = data[index] ?? 0;
+      const y = height / 2 - sample * (height / 2 - 8);
+      if (x === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+
+  private drawAuto(): void {
+    const canvas = this.root.querySelector<HTMLCanvasElement>("[data-auto]");
+    const track = this.track();
+    const ctx = canvas ? this.sizeCanvas(canvas) : null;
+    if (!canvas || !ctx || !track) return;
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    ctx.clearRect(0, 0, width, height);
+    const duration = Math.max(projectDuration(this.project), ticksPerBar() * 8);
+    ctx.strokeStyle = "#e0a045";
+    ctx.beginPath();
+    track.automationVolume.forEach((point, index) => {
+      const x = (point.tick / duration) * width;
+      const y = height - (point.value / 1.4) * height;
+      if (index === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+      ctx.fillStyle = "#ffe7bf";
+      ctx.fillRect(x - 3, y - 3, 6, 6);
+    });
+    ctx.stroke();
+  }
+
+  private drawMeters(): void {
+    const meters = engine.meters();
+    this.root.querySelectorAll<HTMLElement>("[data-meter]").forEach((el) => {
+      const span = el.querySelector("span");
+      if (span) span.style.width = `${Math.round((meters.tracks[el.dataset.meter ?? ""] ?? 0) * 100)}%`;
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-meter-aux]").forEach((el) => {
+      const span = el.querySelector("span");
+      if (span) span.style.width = `${Math.round((meters.auxes[el.dataset.meterAux ?? ""] ?? 0) * 100)}%`;
+    });
+    const master = this.root.querySelector<HTMLElement>("[data-meter-master] span");
+    if (master) master.style.width = `${Math.round(meters.master * 100)}%`;
+  }
+}

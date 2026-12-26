@@ -1,0 +1,55 @@
+export interface ArgonHost {
+  isElectron: boolean;
+  saveProject(name: string, json: string): Promise<boolean>;
+  openProject(): Promise<string | null>;
+  pickFile(accept: string): Promise<{ name: string; bytes: Uint8Array } | null>;
+  saveBytes(name: string, bytes: Uint8Array, mime: string): Promise<boolean>;
+}
+
+declare global {
+  interface Window {
+    argonHost?: ArgonHost;
+  }
+}
+
+function download(name: string, blob: Blob): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+function pickBrowser(accept: string): Promise<File | null> {
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = accept;
+    input.onchange = () => resolve(input.files?.[0] ?? null);
+    input.click();
+  });
+}
+
+export const host: ArgonHost = window.argonHost ?? {
+  isElectron: false,
+  async saveProject(name, json) {
+    download(`${name || "project"}.argon.json`, new Blob([json], { type: "application/json" }));
+    return true;
+  },
+  async openProject() {
+    const file = await pickBrowser(".json,.argon.json,application/json");
+    return file ? file.text() : null;
+  },
+  async pickFile(accept) {
+    const file = await pickBrowser(accept);
+    if (!file) return null;
+    return { name: file.name, bytes: new Uint8Array(await file.arrayBuffer()) };
+  },
+  async saveBytes(name, bytes, mime) {
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    download(name, new Blob([copy], { type: mime }));
+    return true;
+  },
+};
