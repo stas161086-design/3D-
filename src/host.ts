@@ -4,6 +4,11 @@ export interface ArgonHost {
   openProject(): Promise<string | null>;
   pickFile(accept: string): Promise<{ name: string; bytes: Uint8Array } | null>;
   saveBytes(name: string, bytes: Uint8Array, mime: string): Promise<boolean>;
+  vstAvailable(): Promise<boolean>;
+  vstScan(extra?: string[]): Promise<string>;
+  vstParams(payload: { path: string; classId: string }): Promise<string>;
+  vstProcess(payload: { path: string; classId: string; params: Record<string, number>; wav: Uint8Array }): Promise<Uint8Array>;
+  vstRender(payload: { path: string; classId: string; params: Record<string, number>; notes: string; seconds: number; sampleRate: number }): Promise<Uint8Array>;
 }
 
 declare global {
@@ -52,4 +57,9 @@ export const host: ArgonHost = window.argonHost ?? {
     download(name, new Blob([copy], { type: mime }));
     return true;
   },
+  async vstAvailable() { return false; },
+  async vstScan() { return "[]"; },
+  async vstParams() { return "[]"; },
+  async vstProcess() { throw new Error("VST3 host is available in the Windows app"); },
+  async vstRender() { throw new Error("VST3 host is available in the Windows app"); },
 };

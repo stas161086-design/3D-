@@ -1,6 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain } from "electron";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { scanVst, vstHostAvailable, vstParams, vstProcess, vstRender } from "./vstHost";
 
 const isDev = !app.isPackaged;
 
@@ -57,6 +58,12 @@ app.whenReady().then(() => {
     const bytes = await readFile(filePath);
     return { name: path.basename(filePath), bytes: Uint8Array.from(bytes) };
   });
+
+  ipcMain.handle("vst-available", async () => vstHostAvailable());
+  ipcMain.handle("vst-scan", async (_event, extra: string[] = []) => scanVst(extra));
+  ipcMain.handle("vst-params", async (_event, payload: { path: string; classId: string }) => vstParams(payload));
+  ipcMain.handle("vst-process", async (_event, payload: { path: string; classId: string; params: Record<string, number>; wav: Uint8Array }) => vstProcess(payload));
+  ipcMain.handle("vst-render", async (_event, payload: { path: string; classId: string; params: Record<string, number>; notes: string; seconds: number; sampleRate: number }) => vstRender(payload));
 
   ipcMain.handle("save-bytes", async (_event, name: string, bytes: Uint8Array) => {
     const ext = path.extname(name).replace(".", "") || "wav";

@@ -55,7 +55,7 @@ button.danger { border-color: #7a3030; color: #ffd0d0; }
 
 .workspace {
   display: grid;
-  grid-template-columns: 200px minmax(0, 1fr) 220px;
+  grid-template-columns: 220px minmax(0, 1fr) 240px;
   min-height: 0;
   min-width: 0;
 }

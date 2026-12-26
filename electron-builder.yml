@@ -6,6 +6,11 @@ files:
   - dist/**
   - dist-electron/**
   - package.json
+extraResources:
+  - from: native/bin/win/argon-vst-host.exe
+    to: argon-vst-host.exe
+  - from: native/vst-host/LICENSE-VST3.txt
+    to: LICENSE-VST3.txt
 win:
   target:
     - portable

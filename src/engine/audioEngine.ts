@@ -49,7 +49,17 @@ export class AudioEngine {
   private recorder: MediaRecorder | null = null;
   private recordedChunks: Blob[] = [];
   private recordStartedTick = 0;
+  private vstWav = new Map<string, string>();
+  private vstSources: AudioBufferSourceNode[] = [];
   onEnded: (() => void) | null = null;
+
+  setVstRenders(renders: Map<string, string>): void {
+    this.vstWav = renders;
+  }
+
+  clearVstRenders(): void {
+    this.vstWav.clear();
+  }
 
   async ensure(): Promise<AudioContext> {
     if (!this.ctx) this.ctx = new AudioContext();
@@ -120,6 +130,31 @@ export class AudioEngine {
     }
     this.stopVoices();
     this.liveRegions = [];
+  }
+
+  async playPreviewWav(track: Track, wavBase64: string): Promise<void> {
+    const ctx = await this.ensure();
+    const channel = this.channels.get(track.id);
+    if (!channel) return;
+    const buffer = await bufferFromWav(ctx, wavBase64);
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(channel.input);
+    source.start();
+  }
+
+  async renderTrackDry(project: Project, track: Track, seconds: number, sampleRate: number): Promise<Uint8Array> {
+    const offline = new OfflineAudioContext(2, Math.max(1, Math.ceil(seconds * sampleRate)), sampleRate);
+    await this.preload(project, offline);
+    const input = offline.createGain();
+    input.connect(offline.destination);
+    await this.renderTrackOffline(offline, project, track, input);
+    const rendered = await offline.startRendering();
+    return encodeWav({
+      sampleRate,
+      channels: 2,
+      samples: [rendered.getChannelData(0), rendered.getChannelData(1)],
+    });
   }
 
   seek(tick: number): void {
@@ -238,7 +273,8 @@ export class AudioEngine {
     for (const track of project.tracks) {
       if (!trackAudible(project, track)) continue;
       const input = offline.createGain();
-      const rendered = this.chainOffline(offline, input, track.inserts, track.volume, track.pan, false);
+      const vstWav = this.vstWav.get(track.id);
+      const rendered = this.chainOffline(offline, input, vstWav ? [] : track.inserts, track.volume, track.pan, false);
       rendered.connect(master);
       for (const send of track.sends) {
         const aux = auxInputs.get(send.auxId);
@@ -248,7 +284,8 @@ export class AudioEngine {
         rendered.connect(sendGain);
         sendGain.connect(aux);
       }
-      await this.renderTrackOffline(offline, project, track, input);
+      if (vstWav) await this.scheduleBuffer(offline, vstWav, input, 0, 0);
+      else await this.renderTrackOffline(offline, project, track, input);
     }
 
     const rendered = await offline.startRendering();
@@ -343,7 +380,7 @@ export class AudioEngine {
 
     for (const track of project.tracks) {
       const audible = trackAudible(project, track);
-      const graph = this.makeChannel(track.inserts, audible ? track.volume : 0, track.pan, false);
+      const graph = this.makeChannel(this.vstWav.has(track.id) ? [] : track.inserts, audible ? track.volume : 0, track.pan, false);
       graph.panner.connect(this.masterGain);
       for (const send of track.sends) {
         const aux = this.auxChannels.get(send.auxId);
@@ -439,12 +476,17 @@ export class AudioEngine {
         if (!trackAudible(project, track)) continue;
         const graph = this.channels.get(track.id);
         if (!graph) continue;
+        if (this.vstWav.has(track.id)) {
+          this.scheduleVstTrack(project, track, graph.input);
+          continue;
+        }
         for (const region of track.regions) this.scheduleRegion(project, track, region, window.start, window.end, window.shift, graph.input);
       }
       for (const live of this.liveRegions) {
         const track = project.tracks.find((item) => item.id === live.trackId);
         const graph = track ? this.channels.get(track.id) : undefined;
         if (!track || !graph || !trackAudible(project, track)) continue;
+        if (this.vstWav.has(track.id)) continue;
         const looped = { ...live.region, start: live.startedAt, loopCount: 64 };
         this.scheduleRegion(project, track, looped, window.start, window.end, window.shift, graph.input);
       }
@@ -501,6 +543,39 @@ export class AudioEngine {
     }
   }
 
+  private scheduleVstTrack(project: Project, track: Track, dest: AudioNode): void {
+    if (!this.ctx) return;
+    const wav = this.vstWav.get(track.id);
+    if (!wav) return;
+    const key = `vst:${track.id}:${this.startCtxTime}`;
+    if (this.scheduledAudio.has(key)) return;
+    this.scheduledAudio.add(key);
+    void this.scheduleBuffer(this.ctx, wav, dest, this.startCtxTime, ticksToSeconds(this.startTick, project.tempo), project);
+  }
+
+  private async scheduleBuffer(
+    ctx: BaseAudioContext,
+    wavBase64: string,
+    dest: AudioNode,
+    when: number,
+    offset: number,
+    project?: Project,
+  ): Promise<void> {
+    const buffer = await bufferFromWav(ctx, wavBase64);
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(dest);
+    if (project?.cycle.enabled && project.cycle.end > project.cycle.start) {
+      source.loop = true;
+      source.loopStart = ticksToSeconds(project.cycle.start, project.tempo);
+      source.loopEnd = Math.min(buffer.duration, ticksToSeconds(project.cycle.end, project.tempo));
+    }
+    const startAt = ctx === this.ctx ? Math.max(when, ctx.currentTime) : when;
+    const late = ctx === this.ctx ? startAt - when : 0;
+    source.start(startAt, Math.min(buffer.duration, Math.max(0, offset + late)));
+    if (ctx === this.ctx) this.vstSources.push(source);
+  }
+
   private async scheduleAudio(
     ctx: BaseAudioContext,
     region: Region,
@@ -553,6 +628,10 @@ export class AudioEngine {
     const now = this.ctx?.currentTime ?? 0;
     this.voices.forEach((voice) => voice.handle.stop(now));
     this.voices = [];
+    this.vstSources.forEach((source) => {
+      try { source.stop(now); } catch { /* already stopped */ }
+    });
+    this.vstSources = [];
   }
 
   private disposeChannel(channel: ChannelGraph): void {
