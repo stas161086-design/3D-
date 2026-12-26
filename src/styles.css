@@ -87,6 +87,11 @@ button.danger { border-color: #7a3030; color: #ffd0d0; }
 }
 .preset { margin: 4px 10px; padding: 8px; cursor: pointer; }
 .preset.selected { outline: 1px solid var(--accent); }
+.chord-strip { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+.chord { display: flex; gap: 4px; align-items: center; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 4px 6px; }
+.events { width: 100%; border-collapse: collapse; font-size: 12px; }
+.events th, .events td { border-bottom: 1px solid var(--line); padding: 4px 8px; text-align: left; }
+.smart { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; padding: 8px; }
 .preset small { color: var(--muted); display: block; }
 .track-row { display: grid; grid-template-columns: 168px 1fr; min-height: 64px; border-bottom: 1px solid #232836; }
 .track-head { margin: 6px; padding: 6px; border-radius: 8px; }

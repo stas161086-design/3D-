@@ -86,14 +86,29 @@ export const INSTRUMENT_PRESETS: InstrumentPreset[] = [
 
 export const FAMILY_ORDER: InstrumentFamily[] = ["keys", "bass", "synth", "sampler", "acoustic", "drums", "utility"];
 
+export const EFFECT_TYPES: EffectType[] = [
+  "eq", "compressor", "gate", "deesser", "reverb", "delay", "tape", "chorus", "flanger", "phaser",
+  "distortion", "saturate", "amp", "bitcrush", "autofilter", "width", "limiter",
+];
+
 export const EFFECT_DEFAULTS: Record<EffectType, Record<string, number>> = {
-  eq: { low: 0, mid: 0, high: 0, midFreq: 1000 },
+  eq: { low: 0, mid: 0, high: 0, midFreq: 1000, hp: 20, lp: 18000 },
   compressor: { threshold: -18, ratio: 3, attack: 0.01, release: 0.18 },
   reverb: { mix: 0.28, decay: 1.6 },
   delay: { time: 0.28, feedback: 0.32, mix: 0.25 },
   chorus: { rate: 0.8, depth: 0.004, mix: 0.35 },
   distortion: { drive: 0.35, mix: 0.4 },
   limiter: { threshold: -1.5, release: 0.08 },
+  gate: { threshold: 0.04 },
+  deesser: { threshold: -22, freq: 5500 },
+  flanger: { rate: 0.25, depth: 0.002, feedback: 0.35, mix: 0.4 },
+  phaser: { rate: 0.4, depth: 600, mix: 0.45 },
+  bitcrush: { bits: 6, mix: 0.7 },
+  tape: { time: 0.32, feedback: 0.38, tone: 2800, mix: 0.3 },
+  saturate: { drive: 0.4, tone: 0.55, mix: 0.7 },
+  amp: { drive: 0.45, tone: 0.5, mix: 0.8 },
+  autofilter: { rate: 0.6, depth: 900, resonance: 4, cutoff: 700 },
+  width: { width: 1.2 },
 };
 
 export function makeEffect(type: EffectType): EffectSlot {

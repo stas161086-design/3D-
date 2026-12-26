@@ -2,6 +2,7 @@ import { bufferFromWav } from "./buffers";
 import { createEffect, type EffectNode } from "./effects";
 import { isDrumKind, needsSample, renderDrum, renderTone } from "./tones";
 import { playClick, playDrum, playRendered, playSampler, playSynth, type VoiceHandle } from "./voices";
+import { expandMidiNotes } from "../shared/midiFx";
 import { projectDuration, trackAudible } from "../shared/project";
 import { PPQ, secondsToTicks, ticksToSeconds } from "../shared/time";
 import type { AuxBus, EffectSlot, Project, Region, Track } from "../shared/types";
@@ -217,7 +218,8 @@ export class AudioEngine {
     if (!this.ctx || !this.project) return;
     const channel = this.channels.get(track.id);
     if (!channel) return;
-    this.trigger(this.ctx, track, pitch, velocity, this.ctx.currentTime, 0.35, channel.input);
+    const preview = expandMidiNotes([{ id: "preview", pitch, start: 0, length: 168, velocity }], track.midiFx);
+    for (const note of preview) this.trigger(this.ctx, track, note.pitch, note.velocity, this.ctx.currentTime, 0.35, channel.input);
   }
 
   launchLive(track: Track, region: Region, project: Project): void {
@@ -333,6 +335,21 @@ export class AudioEngine {
     });
   }
 
+  async bounceTrack(project: Project, trackId: string): Promise<string> {
+    const track = project.tracks.find((item) => item.id === trackId);
+    if (!track) throw new Error("Track missing");
+    const solo: Project = {
+      ...project,
+      tracks: project.tracks.map((item) => ({ ...item, solo: item.id === trackId, mute: item.id !== trackId })),
+      master: { ...project.master, inserts: [] },
+    };
+    const wav = await this.bounce(solo);
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < wav.length; i += chunk) binary += String.fromCharCode(...wav.subarray(i, i + chunk));
+    return btoa(binary);
+  }
+
   private chainOffline(
     ctx: BaseAudioContext,
     input: GainNode,
@@ -342,7 +359,7 @@ export class AudioEngine {
     mute: boolean,
   ): AudioNode {
     let node: AudioNode = input;
-    for (const slot of inserts.slice(0, 4)) {
+    for (const slot of inserts.slice(0, 8)) {
       if (!slot.enabled) continue;
       const fx = createEffect(ctx, slot);
       node.connect(fx.input);
@@ -365,7 +382,7 @@ export class AudioEngine {
         if (track.type === "audio" && region.audio) {
           await this.scheduleAudio(ctx, region, regionStart, project.tempo, dest, 0);
         } else {
-          for (const note of region.notes) {
+          for (const note of expandMidiNotes(region.notes, track.midiFx)) {
             if (note.start >= region.length) continue;
             const when = ticksToSeconds(regionStart + note.start, project.tempo);
             const dur = ticksToSeconds(Math.min(note.length, region.length - note.start), project.tempo);
@@ -400,7 +417,7 @@ export class AudioEngine {
     this.masterAnalyser = this.ctx.createAnalyser();
     this.masterAnalyser.fftSize = 512;
     let masterNode: AudioNode = this.masterGain;
-    for (const slot of project.master.inserts.slice(0, 4)) {
+    for (const slot of project.master.inserts.slice(0, 8)) {
       if (!slot.enabled) continue;
       const fx = createEffect(this.ctx, slot);
       masterNode.connect(fx.input);
@@ -438,7 +455,7 @@ export class AudioEngine {
     const input = ctx.createGain();
     let node: AudioNode = input;
     const built: EffectNode[] = [];
-    for (const slot of inserts.slice(0, 4)) {
+    for (const slot of inserts.slice(0, 8)) {
       if (!slot.enabled) continue;
       const fx = createEffect(ctx, slot);
       node.connect(fx.input);
@@ -568,7 +585,7 @@ export class AudioEngine {
           void this.scheduleAudio(this.ctx, region, origin, project.tempo, dest, timeBase);
         }
       } else {
-        for (const note of region.notes) {
+        for (const note of expandMidiNotes(region.notes, track.midiFx)) {
           const abs = origin + note.start;
           if (abs < from || abs >= to || note.start >= region.length) continue;
           const when = this.startCtxTime + ticksToSeconds(abs + shift - this.startTick, project.tempo);

@@ -36,7 +36,49 @@ export interface TonePatch {
   color: number;
   motion: number;
 }
-export type EffectType = "eq" | "compressor" | "reverb" | "delay" | "chorus" | "distortion" | "limiter";
+export type EffectType =
+  | "eq"
+  | "compressor"
+  | "reverb"
+  | "delay"
+  | "chorus"
+  | "distortion"
+  | "limiter"
+  | "gate"
+  | "deesser"
+  | "flanger"
+  | "phaser"
+  | "bitcrush"
+  | "tape"
+  | "saturate"
+  | "amp"
+  | "autofilter"
+  | "width";
+
+export type ChordQuality = "maj" | "min" | "dom7" | "min7" | "maj7" | "sus4";
+export type SessionRole = "drums" | "bass" | "keys";
+
+export interface ChordEvent {
+  id: string;
+  start: number;
+  length: number;
+  root: number;
+  quality: ChordQuality;
+}
+
+export interface Marker {
+  id: string;
+  start: number;
+  name: string;
+}
+
+export interface MidiFx {
+  transpose: number;
+  chord: boolean;
+  arp: boolean;
+  arpRate: number;
+  arpOctaves: number;
+}
 export type InsertType = EffectType | "vst";
 
 export interface VstPluginRef {
@@ -145,6 +187,7 @@ export interface Track {
   samplerWav: string | null;
   sampleMode: SampleMode;
   tone: TonePatch;
+  midiFx: MidiFx;
   vst: VstPluginRef | null;
   liveCells: LiveCell[];
 }
@@ -190,6 +233,10 @@ export interface Project {
   master: MasterBus;
   cycle: CycleRange;
   lengthTicks: number;
+  chords: ChordEvent[];
+  markers: Marker[];
+  keyRoot: number;
+  keyMode: "major" | "minor";
 }
 
 export interface TransportState {

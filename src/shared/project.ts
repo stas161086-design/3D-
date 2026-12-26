@@ -1,4 +1,6 @@
 import { uid } from "./ids";
+import { defaultProgression } from "./chords";
+import { DEFAULT_MIDI_FX } from "./midiFx";
 import { INSTRUMENT_PRESETS, makeEffect, presetById } from "./presets";
 import { PPQ, ticksPerBar } from "./time";
 import type { AuxBus, EffectSlot, InstrumentKind, NoteEvent, Project, Region, Track, TrackType } from "./types";
@@ -46,6 +48,7 @@ export function createTrack(type: TrackType, index: number, instrument: Instrume
     samplerWav: null,
     sampleMode: preset.sampleMode,
     tone: { ...preset.tone },
+    midiFx: { ...DEFAULT_MIDI_FX },
     vst: null,
     liveCells: [],
   };
@@ -68,6 +71,10 @@ export function createEmptyProject(name = "Новый проект"): Project {
     master: { volume: 0.85, inserts: [makeEffect("limiter")] },
     cycle: { enabled: false, start: 0, end: ticksPerBar() * 4 },
     lengthTicks: ticksPerBar() * 32,
+    chords: defaultProgression(4),
+    markers: [],
+    keyRoot: 0,
+    keyMode: "major",
   };
 }
 
@@ -168,6 +175,7 @@ export function parseProject(text: string): Project {
     track.vst ??= null;
     track.sampleMode ??= "keys";
     track.tone ??= { mode: 0, color: 0.5, motion: 0.3 };
+    track.midiFx ??= { ...DEFAULT_MIDI_FX };
     track.inserts ??= [];
     for (const slot of track.inserts) slot.vst ??= null;
   }
@@ -175,6 +183,10 @@ export function parseProject(text: string): Project {
     for (const slot of aux.inserts ?? []) slot.vst ??= null;
   }
   for (const slot of data.master?.inserts ?? []) slot.vst ??= null;
+  data.chords ??= defaultProgression(4, data.beatsPerBar ?? 4);
+  data.markers ??= [];
+  data.keyRoot ??= 0;
+  data.keyMode ??= "major";
   return data;
 }
 

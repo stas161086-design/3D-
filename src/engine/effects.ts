@@ -19,6 +19,26 @@ function impulse(ctx: BaseAudioContext, seconds: number): AudioBuffer {
   return buffer;
 }
 
+function gateCurve(threshold: number): Float32Array<ArrayBuffer> {
+  const curve = new Float32Array(new ArrayBuffer(256 * 4));
+  const cut = Math.max(0.001, threshold);
+  for (let i = 0; i < 256; i++) {
+    const x = (i * 2) / 255 - 1;
+    curve[i] = Math.abs(x) < cut ? 0 : x;
+  }
+  return curve;
+}
+
+function crushCurve(bits: number): Float32Array<ArrayBuffer> {
+  const curve = new Float32Array(new ArrayBuffer(256 * 4));
+  const steps = Math.max(2, Math.pow(2, Math.round(bits)));
+  for (let i = 0; i < 256; i++) {
+    const x = (i * 2) / 255 - 1;
+    curve[i] = Math.round(x * steps) / steps;
+  }
+  return curve;
+}
+
 function distortionCurve(drive: number): Float32Array<ArrayBuffer> {
   const curve = new Float32Array(new ArrayBuffer(256 * 4));
   const amount = 1 + drive * 24;
@@ -50,16 +70,24 @@ export function createEffect(ctx: BaseAudioContext, slot: EffectSlot): EffectNod
     const high = ctx.createBiquadFilter();
     high.type = "highshelf";
     high.frequency.value = 4500;
-    input.connect(low);
+    const hp = ctx.createBiquadFilter();
+    hp.type = "highpass";
+    const lp = ctx.createBiquadFilter();
+    lp.type = "lowpass";
+    input.connect(hp);
+    hp.connect(low);
     low.connect(mid);
     mid.connect(high);
-    high.connect(output);
-    nodes.push(low, mid, high);
+    high.connect(lp);
+    lp.connect(output);
+    nodes.push(hp, low, mid, high, lp);
     const update = (next: EffectSlot) => {
+      hp.frequency.value = next.params.hp ?? 20;
       low.gain.value = next.params.low ?? 0;
       mid.gain.value = next.params.mid ?? 0;
       mid.frequency.value = next.params.midFreq ?? 1000;
       high.gain.value = next.params.high ?? 0;
+      lp.frequency.value = next.params.lp ?? 18000;
     };
     update(slot);
     return { input, output, update, dispose: () => nodes.forEach((node) => node.disconnect()) };
@@ -165,6 +193,242 @@ export function createEffect(ctx: BaseAudioContext, slot: EffectSlot): EffectNod
         nodes.forEach((node) => node.disconnect());
       },
     };
+  }
+
+  if (slot.type === "gate") {
+    const shaper = ctx.createWaveShaper();
+    input.connect(shaper);
+    shaper.connect(output);
+    nodes.push(shaper);
+    const update = (next: EffectSlot) => { shaper.curve = gateCurve(next.params.threshold ?? 0.04); };
+    update(slot);
+    return { input, output, update, dispose: () => nodes.forEach((node) => node.disconnect()) };
+  }
+
+  if (slot.type === "deesser") {
+    const low = ctx.createBiquadFilter();
+    low.type = "lowpass";
+    const high = ctx.createBiquadFilter();
+    high.type = "highpass";
+    const comp = ctx.createDynamicsCompressor();
+    input.connect(low);
+    input.connect(high);
+    high.connect(comp);
+    low.connect(output);
+    comp.connect(output);
+    nodes.push(low, high, comp);
+    const update = (next: EffectSlot) => {
+      const freq = next.params.freq ?? 5500;
+      low.frequency.value = freq;
+      high.frequency.value = freq;
+      comp.threshold.value = next.params.threshold ?? -22;
+      comp.ratio.value = 8;
+      comp.attack.value = 0.002;
+      comp.release.value = 0.08;
+    };
+    update(slot);
+    return { input, output, update, dispose: () => nodes.forEach((node) => node.disconnect()) };
+  }
+
+  if (slot.type === "flanger" || slot.type === "tape") {
+    const delay = ctx.createDelay(1);
+    const feedback = ctx.createGain();
+    const tone = ctx.createBiquadFilter();
+    tone.type = "lowpass";
+    const lfo = ctx.createOscillator();
+    const depth = ctx.createGain();
+    const dry = ctx.createGain();
+    const wet = ctx.createGain();
+    lfo.start();
+    lfo.connect(depth);
+    depth.connect(delay.delayTime);
+    input.connect(dry);
+    input.connect(delay);
+    delay.connect(tone);
+    tone.connect(feedback);
+    feedback.connect(delay);
+    tone.connect(wet);
+    dry.connect(output);
+    wet.connect(output);
+    nodes.push(delay, feedback, tone, lfo, depth, dry, wet);
+    const update = (next: EffectSlot) => {
+      const tape = next.type === "tape";
+      delay.delayTime.value = tape ? (next.params.time ?? 0.32) : 0.003;
+      feedback.gain.value = Math.min(0.8, next.params.feedback ?? 0.35);
+      tone.frequency.value = tape ? (next.params.tone ?? 2800) : 8000;
+      lfo.frequency.value = tape ? 0.35 : (next.params.rate ?? 0.25);
+      depth.gain.value = tape ? 0.0015 : (next.params.depth ?? 0.002);
+      const mix = next.params.mix ?? 0.35;
+      dry.gain.value = 1 - mix * 0.45;
+      wet.gain.value = mix;
+    };
+    update(slot);
+    return {
+      input, output, update,
+      dispose: () => {
+        try { lfo.stop(); } catch { /* already stopped */ }
+        nodes.forEach((node) => node.disconnect());
+      },
+    };
+  }
+
+  if (slot.type === "phaser") {
+    const filters = [0, 1, 2, 3].map(() => {
+      const filter = ctx.createBiquadFilter();
+      filter.type = "allpass";
+      filter.frequency.value = 800;
+      return filter;
+    });
+    const lfo = ctx.createOscillator();
+    const depth = ctx.createGain();
+    const dry = ctx.createGain();
+    const wet = ctx.createGain();
+    lfo.start();
+    lfo.connect(depth);
+    input.connect(filters[0]);
+    filters.forEach((filter, index) => {
+      depth.connect(filter.frequency);
+      if (index < filters.length - 1) filter.connect(filters[index + 1]);
+    });
+    filters[filters.length - 1].connect(wet);
+    input.connect(dry);
+    dry.connect(output);
+    wet.connect(output);
+    nodes.push(...filters, lfo, depth, dry, wet);
+    const update = (next: EffectSlot) => {
+      lfo.frequency.value = next.params.rate ?? 0.4;
+      depth.gain.value = next.params.depth ?? 600;
+      const mix = next.params.mix ?? 0.45;
+      dry.gain.value = 1 - mix * 0.4;
+      wet.gain.value = mix;
+    };
+    update(slot);
+    return {
+      input, output, update,
+      dispose: () => {
+        try { lfo.stop(); } catch { /* already stopped */ }
+        nodes.forEach((node) => node.disconnect());
+      },
+    };
+  }
+
+  if (slot.type === "bitcrush") {
+    const shaper = ctx.createWaveShaper();
+    const dry = ctx.createGain();
+    const wet = ctx.createGain();
+    input.connect(dry);
+    input.connect(shaper);
+    shaper.connect(wet);
+    dry.connect(output);
+    wet.connect(output);
+    nodes.push(shaper, dry, wet);
+    const update = (next: EffectSlot) => {
+      shaper.curve = crushCurve(next.params.bits ?? 6);
+      const mix = next.params.mix ?? 0.7;
+      dry.gain.value = 1 - mix;
+      wet.gain.value = mix;
+    };
+    update(slot);
+    return { input, output, update, dispose: () => nodes.forEach((node) => node.disconnect()) };
+  }
+
+  if (slot.type === "saturate" || slot.type === "amp") {
+    const shaper = ctx.createWaveShaper();
+    const tone = ctx.createBiquadFilter();
+    tone.type = slot.type === "amp" ? "lowpass" : "highshelf";
+    const dry = ctx.createGain();
+    const wet = ctx.createGain();
+    input.connect(dry);
+    input.connect(shaper);
+    shaper.connect(tone);
+    tone.connect(wet);
+    dry.connect(output);
+    wet.connect(output);
+    nodes.push(shaper, tone, dry, wet);
+    const update = (next: EffectSlot) => {
+      shaper.curve = distortionCurve(next.params.drive ?? 0.4);
+      if (next.type === "amp") tone.frequency.value = 1800 + (next.params.tone ?? 0.5) * 4200;
+      else {
+        tone.frequency.value = 3200;
+        tone.gain.value = ((next.params.tone ?? 0.55) - 0.5) * 10;
+      }
+      const mix = next.params.mix ?? 0.75;
+      dry.gain.value = 1 - mix * 0.7;
+      wet.gain.value = mix;
+    };
+    update(slot);
+    return { input, output, update, dispose: () => nodes.forEach((node) => node.disconnect()) };
+  }
+
+  if (slot.type === "autofilter") {
+    const filter = ctx.createBiquadFilter();
+    filter.type = "lowpass";
+    const lfo = ctx.createOscillator();
+    const depth = ctx.createGain();
+    lfo.start();
+    lfo.connect(depth);
+    depth.connect(filter.frequency);
+    input.connect(filter);
+    filter.connect(output);
+    nodes.push(filter, lfo, depth);
+    const update = (next: EffectSlot) => {
+      filter.frequency.value = next.params.cutoff ?? 700;
+      filter.Q.value = next.params.resonance ?? 4;
+      lfo.frequency.value = next.params.rate ?? 0.6;
+      depth.gain.value = next.params.depth ?? 900;
+    };
+    update(slot);
+    return {
+      input, output, update,
+      dispose: () => {
+        try { lfo.stop(); } catch { /* already stopped */ }
+        nodes.forEach((node) => node.disconnect());
+      },
+    };
+  }
+
+  if (slot.type === "width") {
+    const splitter = ctx.createChannelSplitter(2);
+    const midL = ctx.createGain();
+    const midR = ctx.createGain();
+    const sideL = ctx.createGain();
+    const invert = ctx.createGain();
+    const sideFromRight = ctx.createGain();
+    const widthL = ctx.createGain();
+    const widthR = ctx.createGain();
+    const sumL = ctx.createGain();
+    const sumR = ctx.createGain();
+    const outMerge = ctx.createChannelMerger(2);
+    midL.gain.value = 0.5;
+    midR.gain.value = 0.5;
+    invert.gain.value = -1;
+    input.connect(splitter);
+    splitter.connect(midL, 0);
+    splitter.connect(midR, 1);
+    splitter.connect(sideL, 0);
+    splitter.connect(invert, 1);
+    invert.connect(sideFromRight);
+    midL.connect(sumL);
+    midR.connect(sumL);
+    midL.connect(sumR);
+    midR.connect(sumR);
+    sideL.connect(widthL);
+    sideFromRight.connect(widthL);
+    sideL.connect(widthR);
+    sideFromRight.connect(widthR);
+    widthL.connect(sumL);
+    widthR.connect(sumR);
+    sumL.connect(outMerge, 0, 0);
+    sumR.connect(outMerge, 0, 1);
+    outMerge.connect(output);
+    nodes.push(splitter, midL, midR, sideL, invert, sideFromRight, widthL, widthR, sumL, sumR, outMerge);
+    const update = (next: EffectSlot) => {
+      const width = next.params.width ?? 1.2;
+      widthL.gain.value = width * 0.5;
+      widthR.gain.value = -width * 0.5;
+    };
+    update(slot);
+    return { input, output, update, dispose: () => nodes.forEach((node) => node.disconnect()) };
   }
 
   const shaper = ctx.createWaveShaper();
