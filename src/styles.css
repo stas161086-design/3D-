@@ -86,6 +86,7 @@ button.danger { border-color: #7a3030; color: #ffd0d0; }
   border-radius: 8px;
 }
 .preset { margin: 4px 10px; padding: 8px; cursor: pointer; }
+.preset.selected { outline: 1px solid var(--accent); }
 .preset small { color: var(--muted); display: block; }
 .track-row { display: grid; grid-template-columns: 168px 1fr; min-height: 64px; border-bottom: 1px solid #232836; }
 .track-head { margin: 6px; padding: 6px; border-radius: 8px; }

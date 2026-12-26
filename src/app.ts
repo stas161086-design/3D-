@@ -6,7 +6,9 @@ import { generateDrumPart, type DrumStyle } from "./shared/drumGen";
 import { History } from "./shared/history";
 import { uid } from "./shared/ids";
 import { encodeMidi, parseMidi } from "./shared/midiFile";
-import { INSTRUMENT_PRESETS, makeEffect, presetById } from "./shared/presets";
+import { isDrumKind, needsSample } from "./engine/tones";
+import { FAMILY_ORDER, INSTRUMENT_PRESETS, makeEffect, presetById } from "./shared/presets";
+import { generateBassPart, generateChordPart } from "./shared/partGen";
 import {
   createDemoProject,
   createEmptyProject,
@@ -174,11 +176,14 @@ class StudioApp {
         <div class="workspace">
           <aside class="panel">
             <h2>${this.tr("library")}</h2>
-            ${INSTRUMENT_PRESETS.map((preset) => `
-              <div class="preset" data-preset="${preset.id}">
-                ${this.locale === "ru" ? preset.nameRu : preset.nameEn}
-                <small>${preset.instrument}</small>
-              </div>`).join("")}
+            ${FAMILY_ORDER.map((family) => `
+              <h2>${this.tr(family === "drums" ? "drumFamily" : family)}</h2>
+              ${INSTRUMENT_PRESETS.filter((preset) => preset.family === family).map((preset) => `
+                <div class="preset ${this.track()?.presetId === preset.id ? "selected" : ""}" data-preset="${preset.id}">
+                  ${this.locale === "ru" ? preset.nameRu : preset.nameEn}
+                  <small>${preset.instrument}</small>
+                </div>`).join("")}
+            `).join("")}
             <h2>VST3</h2>
             <div class="mini" style="padding:0 10px 6px"><button data-act="scan-vst">${this.tr("scanVst")}</button></div>
             <div class="help">${this.vstNote || this.tr("vstHint")}</div>
@@ -333,8 +338,8 @@ class StudioApp {
   private stepsView(track: Track | undefined): string {
     const region = this.region();
     if (!track || !region || track.type !== "instrument") return `<div class="help">${this.tr("noSelection")}</div>`;
-    const rows = track.instrument === "drums" ? [36, 38, 42, 46] : [60, 62, 64, 67];
-    const labels = track.instrument === "drums" ? ["Kick", "Snare", "Hat", "Open"] : ["C4", "D4", "E4", "G4"];
+    const rows = isDrumKind(track.instrument) ? [36, 38, 42, 46] : [60, 62, 64, 67];
+    const labels = isDrumKind(track.instrument) ? ["Kick", "Snare", "Hat", "Open"] : ["C4", "D4", "E4", "G4"];
     return `<div class="steps">${rows.map((pitch, row) => `
       <div class="step-row"><div>${labels[row]}</div>
         ${Array.from({ length: 16 }, (_, step) => {
@@ -365,7 +370,12 @@ class StudioApp {
       <div class="field"><label>${this.tr("track")}</label><input data-track-name value="${track.name}"></div>
       <div class="field"><label>${this.tr("volume")}</label><input data-insp-vol type="range" min="0" max="1.4" step="0.01" value="${track.volume}"></div>
       <div class="field"><label>${this.tr("pan")}</label><input data-insp-pan type="range" min="-1" max="1" step="0.01" value="${track.pan}"></div>
-      ${track.instrument === "sampler" ? `<div class="field"><button data-act="sample">${this.tr("loadSample")}</button></div>` : ""}
+      ${track.type === "instrument" ? `<div class="field"><label>${this.tr("instrument")}</label><div>${this.locale === "ru" ? presetById(track.presetId).nameRu : presetById(track.presetId).nameEn}</div></div>` : ""}
+      ${track.type === "instrument" && track.instrument !== "synth" && track.instrument !== "drums" && track.instrument !== "external" ? `
+        <div class="field"><label>${this.tr("color")} ${(track.tone?.color ?? 0.5).toFixed(2)}</label><input data-tone-color type="range" min="0" max="1" step="0.01" value="${track.tone?.color ?? 0.5}"></div>
+        <div class="field"><label>${this.tr("motion")} ${(track.tone?.motion ?? 0.3).toFixed(2)}</label><input data-tone-motion type="range" min="0" max="1" step="0.01" value="${track.tone?.motion ?? 0.3}"></div>` : ""}
+      ${needsSample(track.instrument) ? `<div class="field"><button data-act="sample">${this.tr("loadSample")}</button></div>` : ""}
+      ${track.type === "instrument" && !isDrumKind(track.instrument) ? `<div class="field"><button data-act="gen-part">${this.tr("generatePart")}</button></div>` : ""}
       ${track.vst ? `<div class="field"><label>VST3</label><div>${escapeHtml(track.vst.name)}</div><button data-act="plugin-window">${this.tr("pluginWindow")}</button><button data-act="clear-vst">${this.tr("remove")}</button></div>
         ${(this.vstParams.get(track.id) ?? []).slice(0, 12).map((param) => `
           <div class="field"><label>${escapeHtml(param.title)}</label>
@@ -502,6 +512,16 @@ class StudioApp {
     });
     this.root.querySelector<HTMLInputElement>("[data-insp-pan]")?.addEventListener("input", (event) => {
       if (track) { track.pan = Number((event.target as HTMLInputElement).value); void engine.setProject(this.project); }
+    });
+    this.root.querySelector<HTMLInputElement>("[data-tone-color]")?.addEventListener("input", (event) => {
+      if (!track) return;
+      track.tone = { ...(track.tone ?? { mode: 0, color: 0.5, motion: 0.3 }), color: Number((event.target as HTMLInputElement).value) };
+      void engine.setProject(this.project);
+    });
+    this.root.querySelector<HTMLInputElement>("[data-tone-motion]")?.addEventListener("input", (event) => {
+      if (!track) return;
+      track.tone = { ...(track.tone ?? { mode: 0, color: 0.5, motion: 0.3 }), motion: Number((event.target as HTMLInputElement).value) };
+      void engine.setProject(this.project);
     });
     if (!region) return;
     this.root.querySelector<HTMLInputElement>("[data-region-name]")?.addEventListener("change", (event) => {
@@ -775,6 +795,7 @@ class StudioApp {
     else if (action === "dup") this.duplicateRegion();
     else if (action === "del") this.deleteRegion();
     else if (action === "gen-drums") this.generateDrums();
+    else if (action === "gen-part") this.generatePart();
     else if (action === "sample") await this.loadSample();
     else if (action === "master-lim") this.commit(() => {
       if (!this.project.master.inserts.some((fx) => fx.type === "limiter")) this.project.master.inserts.push(makeEffect("limiter"));
@@ -815,6 +836,8 @@ class StudioApp {
       track.presetId = preset.id;
       track.instrument = preset.instrument;
       track.synth = { ...preset.synth };
+      track.tone = { ...preset.tone };
+      track.sampleMode = preset.sampleMode;
       track.vst = null;
     });
   }
@@ -865,7 +888,7 @@ class StudioApp {
   private generateDrums(): void {
     let track = this.track();
     this.commit(() => {
-      if (!track || track.instrument !== "drums") {
+      if (!track || !isDrumKind(track.instrument)) {
         track = createTrack("instrument", this.project.tracks.length, "drums");
         track.name = this.locale === "ru" ? "Барабаны" : "Drums";
         track.presetId = "kit-studio";
@@ -1329,12 +1352,26 @@ class StudioApp {
     await host.saveBytes(`${this.project.name || "song"}.mid`, encodeMidi(notes, this.project.tempo), "audio/midi");
   }
 
+  private generatePart(): void {
+    const track = this.track();
+    if (!track || track.type !== "instrument") return;
+    this.commit(() => {
+      const bass = track.instrument === "bass" || track.instrument === "monobass" || track.presetId === "bass-round";
+      const notes = bass ? generateBassPart(4) : generateChordPart(4);
+      const region = this.region() ?? createRegion({ name: track.name, start: 0, length: ticksPerBar() * 4, color: track.color });
+      region.notes = notes;
+      region.length = ticksPerBar() * 4;
+      if (!track.regions.includes(region)) track.regions.push(region);
+      this.selectedRegionId = region.id;
+    });
+  }
+
   private async loadSample(): Promise<void> {
     const track = this.track();
     const file = await host.pickFile(".wav,audio/wav");
     if (!track || !file) return;
     this.commit(() => {
-      track.instrument = "sampler";
+      if (!needsSample(track.instrument)) track.instrument = "sampler";
       track.samplerWav = bytesToBase64(file.bytes);
     });
   }
