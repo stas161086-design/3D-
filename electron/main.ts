@@ -1,0 +1,80 @@
+import { app, BrowserWindow, dialog, ipcMain } from "electron";
+import { readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+
+const isDev = !app.isPackaged;
+
+function createWindow(): void {
+  const win = new BrowserWindow({
+    width: 1440,
+    height: 900,
+    minWidth: 1100,
+    minHeight: 720,
+    backgroundColor: "#101216",
+    title: "Argon Studio",
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  if (isDev && process.env.VITE_DEV_SERVER) {
+    void win.loadURL(process.env.VITE_DEV_SERVER);
+  } else {
+    void win.loadFile(path.join(__dirname, "../dist/index.html"));
+  }
+}
+
+app.whenReady().then(() => {
+  ipcMain.handle("save-project", async (_event, name: string, json: string) => {
+    const result = await dialog.showSaveDialog({
+      defaultPath: `${name || "project"}.argon.json`,
+      filters: [{ name: "Argon Project", extensions: ["json"] }],
+    });
+    if (result.canceled || !result.filePath) return false;
+    await writeFile(result.filePath, json, "utf8");
+    return true;
+  });
+
+  ipcMain.handle("open-project", async () => {
+    const result = await dialog.showOpenDialog({
+      filters: [{ name: "Argon Project", extensions: ["json"] }],
+      properties: ["openFile"],
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    return readFile(result.filePaths[0], "utf8");
+  });
+
+  ipcMain.handle("pick-file", async (_event, accept: string) => {
+    const extensions = accept.includes("mid") ? ["wav", "mid", "midi"] : ["wav"];
+    const result = await dialog.showOpenDialog({
+      filters: [{ name: "Media", extensions }],
+      properties: ["openFile"],
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    const filePath = result.filePaths[0];
+    const bytes = await readFile(filePath);
+    return { name: path.basename(filePath), bytes: Uint8Array.from(bytes) };
+  });
+
+  ipcMain.handle("save-bytes", async (_event, name: string, bytes: Uint8Array) => {
+    const ext = path.extname(name).replace(".", "") || "wav";
+    const result = await dialog.showSaveDialog({
+      defaultPath: name,
+      filters: [{ name: ext.toUpperCase(), extensions: [ext] }],
+    });
+    if (result.canceled || !result.filePath) return false;
+    await writeFile(result.filePath, Buffer.from(bytes));
+    return true;
+  });
+
+  createWindow();
+  app.on("activate", () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+});
+
+app.on("window-all-closed", () => {
+  if (process.platform !== "darwin") app.quit();
+});
