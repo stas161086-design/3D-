@@ -21,7 +21,6 @@ export function graphKey(project: Project, renderedTracks: Iterable<string> = []
   });
   const auxes = project.auxes.map((aux) => `${aux.id}:${insertKey(aux.inserts)}`);
   return [
-    `sr:${project.engine?.sampleRate ?? 44100}`,
     `master:${insertKey(project.master.inserts)}`,
     `aux:${auxes.join("|")}`,
     `trk:${tracks.join("|")}`,
