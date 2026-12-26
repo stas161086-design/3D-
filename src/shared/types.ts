@@ -1,5 +1,41 @@
 export type TrackType = "audio" | "instrument";
-export type InstrumentKind = "synth" | "drums" | "sampler";
+export type InstrumentKind =
+  | "synth"
+  | "drums"
+  | "sampler"
+  | "spectrum"
+  | "grain"
+  | "piano"
+  | "bass"
+  | "strings"
+  | "horns"
+  | "kit"
+  | "pads"
+  | "drumsynth"
+  | "beatbox"
+  | "retro"
+  | "triple"
+  | "analog"
+  | "fm"
+  | "pad80"
+  | "monobass"
+  | "poly"
+  | "model"
+  | "vocoder"
+  | "organ"
+  | "epiano"
+  | "clav"
+  | "mellotron"
+  | "external";
+
+export type SampleMode = "keys" | "slice" | "grain";
+export type InstrumentFamily = "keys" | "bass" | "synth" | "sampler" | "acoustic" | "drums" | "utility";
+
+export interface TonePatch {
+  mode: number;
+  color: number;
+  motion: number;
+}
 export type EffectType = "eq" | "compressor" | "reverb" | "delay" | "chorus" | "distortion" | "limiter";
 export type InsertType = EffectType | "vst";
 
@@ -107,6 +143,8 @@ export interface Track {
   synth: SynthParams;
   samplerRoot: number;
   samplerWav: string | null;
+  sampleMode: SampleMode;
+  tone: TonePatch;
   vst: VstPluginRef | null;
   liveCells: LiveCell[];
 }

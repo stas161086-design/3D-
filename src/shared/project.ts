@@ -1,5 +1,5 @@
 import { uid } from "./ids";
-import { makeEffect, presetById } from "./presets";
+import { INSTRUMENT_PRESETS, makeEffect, presetById } from "./presets";
 import { PPQ, ticksPerBar } from "./time";
 import type { AuxBus, EffectSlot, InstrumentKind, NoteEvent, Project, Region, Track, TrackType } from "./types";
 
@@ -23,7 +23,7 @@ export function createRegion(partial: Partial<Region> & { start: number; length:
 }
 
 export function createTrack(type: TrackType, index: number, instrument: InstrumentKind = "synth"): Track {
-  const preset = instrument === "drums" ? presetById("kit-studio") : instrument === "sampler" ? presetById("sampler-basic") : presetById("keys-warm");
+  const preset = instrument === "drums" ? presetById("kit-studio") : instrument === "sampler" ? presetById("sampler-basic") : INSTRUMENT_PRESETS.find((item) => item.instrument === instrument) ?? presetById("keys-warm");
   return {
     id: uid("trk"),
     name: type === "audio" ? `Audio ${index + 1}` : `Instrument ${index + 1}`,
@@ -44,6 +44,8 @@ export function createTrack(type: TrackType, index: number, instrument: Instrume
     synth: { ...preset.synth },
     samplerRoot: 60,
     samplerWav: null,
+    sampleMode: preset.sampleMode,
+    tone: { ...preset.tone },
     vst: null,
     liveCells: [],
   };
@@ -164,6 +166,8 @@ export function parseProject(text: string): Project {
   if (!data || data.version !== 1 || !Array.isArray(data.tracks)) throw new Error("Invalid project");
   for (const track of data.tracks) {
     track.vst ??= null;
+    track.sampleMode ??= "keys";
+    track.tone ??= { mode: 0, color: 0.5, motion: 0.3 };
     track.inserts ??= [];
     for (const slot of track.inserts) slot.vst ??= null;
   }

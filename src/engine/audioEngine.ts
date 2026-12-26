@@ -1,6 +1,7 @@
 import { bufferFromWav } from "./buffers";
 import { createEffect, type EffectNode } from "./effects";
-import { playClick, playDrum, playSampler, playSynth, type VoiceHandle } from "./voices";
+import { isDrumKind, needsSample, renderDrum, renderTone } from "./tones";
+import { playClick, playDrum, playRendered, playSampler, playSynth, type VoiceHandle } from "./voices";
 import { projectDuration, trackAudible } from "../shared/project";
 import { PPQ, secondsToTicks, ticksToSeconds } from "../shared/time";
 import type { AuxBus, EffectSlot, Project, Region, Track } from "../shared/types";
@@ -109,6 +110,27 @@ export class AudioEngine {
 
   setMetronome(on: boolean): void {
     this.metronome = on;
+  }
+
+  private midiOut: MIDIOutput | null = null;
+
+  private async ensureMidiOut(): Promise<void> {
+    if (this.midiOut || typeof navigator === "undefined" || !navigator.requestMIDIAccess) return;
+    try {
+      const access = await navigator.requestMIDIAccess();
+      this.midiOut = [...access.outputs.values()][0] ?? null;
+    } catch {
+      this.midiOut = null;
+    }
+  }
+
+  private sendExternal(pitch: number, velocity: number, when: number, duration: number): void {
+    void this.ensureMidiOut().then(() => {
+      if (!this.midiOut || !this.ctx) return;
+      const start = performance.now() + Math.max(0, when - this.ctx.currentTime) * 1000;
+      this.midiOut.send([0x90, pitch, Math.max(1, Math.min(127, velocity))], start);
+      this.midiOut.send([0x80, pitch, 0], start + duration * 1000);
+    });
   }
 
   async play(project: Project, fromTick: number): Promise<void> {
@@ -631,11 +653,25 @@ export class AudioEngine {
   private trigger(ctx: BaseAudioContext, track: Track, pitch: number, velocity: number, when: number, duration: number, dest: AudioNode): void {
     let handle: VoiceHandle;
     if (track.instrument === "drums") handle = playDrum(ctx, dest, pitch, velocity, when, track.presetId === "kit-tight");
-    else if (track.instrument === "sampler") {
+    else if (isDrumKind(track.instrument)) {
+      const tone = track.tone ?? { mode: 0, color: 0.5, motion: 0.3 };
+      handle = playRendered(ctx, dest, renderDrum(track.instrument, pitch, velocity, ctx.sampleRate, tone), when);
+    }
+    else if (track.instrument === "sampler" && (track.sampleMode ?? "keys") === "keys") {
       const buffer = this.samplerBuffers.get(track.id);
       if (!buffer) handle = playSynth(ctx, dest, pitch, velocity, when, duration, track.synth);
       else handle = playSampler(ctx, dest, buffer, pitch, track.samplerRoot, velocity, when, duration);
-    } else handle = playSynth(ctx, dest, pitch, velocity, when, duration, track.synth);
+    } else if (track.instrument === "synth") handle = playSynth(ctx, dest, pitch, velocity, when, duration, track.synth);
+    else if (track.instrument === "external") {
+      if (ctx === this.ctx) this.sendExternal(pitch, velocity, when, duration);
+      handle = { stop() { /* note off is already scheduled */ } };
+    } else {
+      const buffer = needsSample(track.instrument) || track.sampleMode === "slice" ? this.samplerBuffers.get(track.id) : undefined;
+      const sample = buffer ? buffer.getChannelData(0) : undefined;
+      const tone = track.tone ?? { mode: track.sampleMode === "slice" ? 1 : 0, color: 0.5, motion: 0.3 };
+      const samples = renderTone(track.instrument, pitch, velocity, duration, ctx.sampleRate, tone, sample);
+      handle = playRendered(ctx, dest, samples, when);
+    }
     if (ctx === this.ctx) this.voices.push({ handle, end: when + duration + 1 });
   }
 

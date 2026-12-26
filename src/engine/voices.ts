@@ -196,6 +196,22 @@ export function playSampler(
   };
 }
 
+export function playRendered(ctx: BaseAudioContext, dest: AudioNode, samples: Float32Array, when: number): VoiceHandle {
+  const buffer = ctx.createBuffer(1, Math.max(1, samples.length), ctx.sampleRate);
+  const channel = new Float32Array(samples.length);
+  channel.set(samples);
+  buffer.copyToChannel(channel, 0);
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.connect(dest);
+  source.start(when);
+  return {
+    stop(at: number) {
+      try { source.stop(at); } catch { /* already stopped */ }
+    },
+  };
+}
+
 export function playClick(ctx: BaseAudioContext, dest: AudioNode, when: number, accent: boolean): void {
   const osc = ctx.createOscillator();
   const gain = ctx.createGain();

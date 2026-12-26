@@ -28,9 +28,16 @@ describe("project", () => {
     expect(restored.tracks[1].vst?.name).toBe("Example");
     expect(restored.tracks[1].vst?.params["100"]).toBe(0.25);
 
-    const legacy = JSON.parse(serializeProject(createDemoProject())) as { tracks: { vst?: unknown }[] };
-    for (const track of legacy.tracks) delete track.vst;
-    expect(parseProject(JSON.stringify(legacy)).tracks[0].vst).toBeNull();
+    const legacy = JSON.parse(serializeProject(createDemoProject())) as { tracks: { vst?: unknown; tone?: unknown; sampleMode?: unknown }[] };
+    for (const track of legacy.tracks) {
+      delete track.vst;
+      delete track.tone;
+      delete track.sampleMode;
+    }
+    const restoredLegacy = parseProject(JSON.stringify(legacy));
+    expect(restoredLegacy.tracks[0].vst).toBeNull();
+    expect(restoredLegacy.tracks[0].sampleMode).toBe("keys");
+    expect(restoredLegacy.tracks[0].tone.color).toBe(0.5);
   });
 });
 
