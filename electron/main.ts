@@ -1,7 +1,8 @@
 import { app, BrowserWindow, dialog, ipcMain } from "electron";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { scanVst, vstHostAvailable, vstParams, vstProcess, vstRender } from "./vstHost";
+import { asioHostAvailable, asioList, asioPanel, asioPlay, asioRecordStart, asioRecordStop, asioStop } from "./asioHost";
+import { scanVst, vstEditor, vstHostAvailable, vstParams, vstProcess, vstRender } from "./vstHost";
 
 const isDev = !app.isPackaged;
 
@@ -64,6 +65,14 @@ app.whenReady().then(() => {
   ipcMain.handle("vst-params", async (_event, payload: { path: string; classId: string }) => vstParams(payload));
   ipcMain.handle("vst-process", async (_event, payload: { path: string; classId: string; params: Record<string, number>; wav: Uint8Array }) => vstProcess(payload));
   ipcMain.handle("vst-render", async (_event, payload: { path: string; classId: string; params: Record<string, number>; notes: string; seconds: number; sampleRate: number }) => vstRender(payload));
+  ipcMain.handle("vst-editor", async (_event, payload: { path: string; classId: string; name: string; params: Record<string, number> }) => vstEditor(payload));
+  ipcMain.handle("asio-available", async () => asioHostAvailable());
+  ipcMain.handle("asio-list", async () => asioList());
+  ipcMain.handle("asio-panel", async (_event, driver: string) => asioPanel(driver));
+  ipcMain.handle("asio-play", async (_event, payload: { driver: string; wav: Uint8Array; start: number; loop: boolean }) => asioPlay(payload));
+  ipcMain.handle("asio-stop", async () => asioStop());
+  ipcMain.handle("asio-record-start", async (_event, driver: string) => asioRecordStart(driver));
+  ipcMain.handle("asio-record-stop", async () => asioRecordStop());
 
   ipcMain.handle("save-bytes", async (_event, name: string, bytes: Uint8Array) => {
     const ext = path.extname(name).replace(".", "") || "wav";

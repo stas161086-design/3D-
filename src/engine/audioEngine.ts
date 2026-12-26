@@ -51,7 +51,18 @@ export class AudioEngine {
   private recordStartedTick = 0;
   private vstWav = new Map<string, string>();
   private vstSources: AudioBufferSourceNode[] = [];
+  private outputMuted = false;
   onEnded: (() => void) | null = null;
+
+  setOutputMuted(muted: boolean): void {
+    this.outputMuted = muted;
+    this.applyMasterGain();
+  }
+
+  private applyMasterGain(): void {
+    if (!this.masterGain || !this.project) return;
+    this.masterGain.gain.value = this.outputMuted ? 0 : this.project.master.volume;
+  }
 
   setVstRenders(renders: Map<string, string>): void {
     this.vstWav = renders;
@@ -241,6 +252,10 @@ export class AudioEngine {
     return this.recordStartedTick;
   }
 
+  markRecordStart(tick: number): void {
+    this.recordStartedTick = tick;
+  }
+
   async bounce(project: Project): Promise<Uint8Array> {
     const durationTicks = projectDuration(project);
     const seconds = ticksToSeconds(durationTicks, project.tempo) + 1.2;
@@ -359,7 +374,7 @@ export class AudioEngine {
     this.masterGain?.disconnect();
 
     this.masterGain = this.ctx.createGain();
-    this.masterGain.gain.value = project.master.volume;
+    this.applyMasterGain();
     this.masterAnalyser = this.ctx.createAnalyser();
     this.masterAnalyser.fftSize = 512;
     let masterNode: AudioNode = this.masterGain;

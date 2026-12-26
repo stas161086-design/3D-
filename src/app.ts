@@ -20,7 +20,7 @@ import {
   serializeProject,
 } from "./shared/project";
 import { GRID, quantizeNotes } from "./shared/quantize";
-import { clamp, formatPosition, PPQ, secondsToTicks, ticksPerBar } from "./shared/time";
+import { clamp, formatPosition, PPQ, secondsToTicks, ticksPerBar, ticksToSeconds } from "./shared/time";
 import type { EffectType, Locale, NoteEvent, Project, Region, Track, VstParamInfo, VstPluginRef, VstScanItem } from "./shared/types";
 import { base64ToBytes, bytesToBase64, decodeWav } from "./shared/wav";
 
@@ -83,6 +83,12 @@ class StudioApp {
   private vstParams = new Map<string, VstParamInfo[]>();
   private vstReady = false;
   private vstNote = "";
+  private audioOut: "system" | "asio" = "system";
+  private asioDriver = "";
+  private asioDrivers: string[] = [];
+  private asioNote = "";
+  private asioSession = 0;
+  private asioRecording = false;
 
   constructor(private root: HTMLElement) {}
 
@@ -98,10 +104,13 @@ class StudioApp {
     engine.onEnded = () => {
       this.playing = false;
       this.position = 0;
+      if (this.audioOut === "asio") void host.asioStop();
+      engine.setOutputMuted(false);
       this.render();
     };
     void engine.setProject(this.project);
     void this.scanVst();
+    void this.refreshAsio();
   }
 
   private tr(key: MessageKey): string {
@@ -178,6 +187,23 @@ class StudioApp {
                 ${escapeHtml(plugin.name)}
                 <small>${escapeHtml(plugin.vendor)} · ${plugin.instrument ? this.tr("vstInstrument") : this.tr("vstEffect")}</small>
               </div>`).join("")}
+            <h2>${this.tr("asio")}</h2>
+            <div class="field"><label>${this.tr("asio")}</label>
+              <select data-audio-out>
+                <option value="system" ${this.audioOut === "system" ? "selected" : ""}>${this.tr("asioSystem")}</option>
+                <option value="asio" ${this.audioOut === "asio" ? "selected" : ""}>ASIO</option>
+              </select>
+            </div>
+            <div class="field"><label>ASIO</label>
+              <select data-asio-driver>
+                ${this.asioDrivers.map((name) => `<option value="${escapeHtml(name)}" ${name === this.asioDriver ? "selected" : ""}>${escapeHtml(name)}</option>`).join("")}
+              </select>
+            </div>
+            <div class="mini" style="padding:0 10px 6px">
+              <button data-act="asio-refresh">${this.tr("asioRefresh")}</button>
+              <button data-act="asio-panel">${this.tr("asioPanel")}</button>
+            </div>
+            <div class="help">${this.asioNote || this.tr("asioHint")}</div>
             <div class="help">${this.tr("device")}<br>${this.tr("buffer")}</div>
           </aside>
           <section class="center">
@@ -340,13 +366,14 @@ class StudioApp {
       <div class="field"><label>${this.tr("volume")}</label><input data-insp-vol type="range" min="0" max="1.4" step="0.01" value="${track.volume}"></div>
       <div class="field"><label>${this.tr("pan")}</label><input data-insp-pan type="range" min="-1" max="1" step="0.01" value="${track.pan}"></div>
       ${track.instrument === "sampler" ? `<div class="field"><button data-act="sample">${this.tr("loadSample")}</button></div>` : ""}
-      ${track.vst ? `<div class="field"><label>VST3</label><div>${escapeHtml(track.vst.name)}</div><button data-act="clear-vst">${this.tr("remove")}</button></div>
+      ${track.vst ? `<div class="field"><label>VST3</label><div>${escapeHtml(track.vst.name)}</div><button data-act="plugin-window">${this.tr("pluginWindow")}</button><button data-act="clear-vst">${this.tr("remove")}</button></div>
         ${(this.vstParams.get(track.id) ?? []).slice(0, 12).map((param) => `
           <div class="field"><label>${escapeHtml(param.title)}</label>
             <input data-vst-param="${param.id}" type="range" min="0" max="1" step="0.01" value="${track.vst?.params[String(param.id)] ?? param.value}">
           </div>`).join("")}` : ""}
       ${track.inserts.filter((slot) => slot.type === "vst" && slot.vst).map((slot) => `
         <div class="field"><label>${escapeHtml(slot.vst?.name ?? "VST3")}</label>
+          <button data-plugin-window="${slot.id}">${this.tr("pluginWindow")}</button>
           <button data-clear-insert="${slot.id}">${this.tr("remove")}</button>
         </div>
         ${(this.vstParams.get(slot.id) ?? []).slice(0, 8).map((param) => `
@@ -413,6 +440,13 @@ class StudioApp {
     this.root.querySelector<HTMLInputElement>("[data-tempo]")?.addEventListener("change", (event) => {
       const value = Number((event.target as HTMLInputElement).value);
       this.commit(() => { this.project.tempo = clamp(value, 40, 220); });
+    });
+    this.root.querySelector<HTMLSelectElement>("[data-audio-out]")?.addEventListener("change", (event) => {
+      this.audioOut = (event.target as HTMLSelectElement).value === "asio" ? "asio" : "system";
+      this.render();
+    });
+    this.root.querySelector<HTMLSelectElement>("[data-asio-driver]")?.addEventListener("change", (event) => {
+      this.asioDriver = (event.target as HTMLSelectElement).value;
     });
     this.bindMixer();
     this.bindInspector();
@@ -724,6 +758,9 @@ class StudioApp {
     else if (action === "count") { this.countIn = !this.countIn; this.render(); }
     else if (action === "lang") { this.locale = this.locale === "ru" ? "en" : "ru"; this.render(); }
     else if (action === "scan-vst") await this.scanVst();
+    else if (action === "plugin-window") await this.openPluginWindow();
+    else if (action === "asio-refresh") await this.refreshAsio();
+    else if (action === "asio-panel") await this.openAsioPanel();
     else if (action === "clear-vst") {
       const track = this.track();
       if (track) this.commit(() => { track.vst = null; });
@@ -941,6 +978,9 @@ class StudioApp {
         });
       });
     });
+    this.root.querySelectorAll<HTMLElement>("[data-plugin-window]").forEach((el) => {
+      el.addEventListener("click", () => void this.openPluginWindow(el.dataset.pluginWindow));
+    });
     this.root.querySelectorAll<HTMLElement>("[data-clear-insert]").forEach((el) => {
       el.addEventListener("click", () => {
         const track = this.track();
@@ -999,11 +1039,78 @@ class StudioApp {
     }
   }
 
+  private async refreshAsio(): Promise<void> {
+    if (!(await host.asioAvailable())) {
+      this.asioNote = this.tr("asioMissing");
+      this.render();
+      return;
+    }
+    try {
+      const listed = JSON.parse(await host.asioList()) as { name: string }[];
+      this.asioDrivers = listed.map((item) => item.name);
+      if (!this.asioDrivers.includes(this.asioDriver)) this.asioDriver = this.asioDrivers[0] ?? "";
+      this.asioNote = this.asioDrivers.length ? this.tr("asioHint") : this.tr("asioNone");
+    } catch (error) {
+      this.asioNote = error instanceof Error ? error.message : String(error);
+    }
+    this.render();
+  }
+
+  private async openAsioPanel(): Promise<void> {
+    if (!this.asioDriver) {
+      this.status = this.tr("asioNone");
+      this.render();
+      return;
+    }
+    try {
+      await host.asioPanel(this.asioDriver);
+    } catch (error) {
+      this.status = error instanceof Error ? error.message : String(error);
+      this.render();
+    }
+  }
+
+  private async openPluginWindow(insertId?: string): Promise<void> {
+    const track = this.track();
+    const slot = insertId ? track?.inserts.find((item) => item.id === insertId) : undefined;
+    const plugin = slot?.vst ?? track?.vst;
+    if (!plugin) return;
+    this.status = this.tr("pluginWindowOpen");
+    this.render();
+    try {
+      const result = JSON.parse(await host.vstEditor({
+        path: plugin.path,
+        classId: plugin.classId,
+        name: plugin.name,
+        params: plugin.params,
+      })) as { params: { id: number; value: number }[] };
+      this.commit(() => {
+        for (const param of result.params) plugin.params[String(param.id)] = param.value;
+      });
+      const key = slot?.id ?? track?.id;
+      const known = key ? this.vstParams.get(key) : undefined;
+      if (key && known) {
+        this.vstParams.set(key, known.map((param) => ({ ...param, value: plugin.params[String(param.id)] ?? param.value })));
+      }
+      this.status = plugin.name;
+    } catch (error) {
+      this.status = error instanceof Error ? error.message : String(error);
+    }
+    this.render();
+  }
+
+  private async stopPlayback(): Promise<void> {
+    this.asioSession += 1;
+    if (this.audioOut === "asio") await host.asioStop();
+    engine.setOutputMuted(false);
+    engine.stop();
+    this.playing = false;
+  }
+
   private async togglePlay(): Promise<void> {
     await engine.ensure();
     if (this.playing) {
-      engine.stop();
-      this.playing = false;
+      await this.stopPlayback();
       this.render();
       return;
     }
@@ -1015,6 +1122,49 @@ class StudioApp {
       this.render();
       return;
     }
+    if (this.audioOut === "asio") {
+      if (!(await host.asioAvailable())) {
+        this.status = this.tr("asioMissing");
+        this.render();
+        return;
+      }
+      if (!this.asioDriver) {
+        this.status = this.tr("asioNone");
+        this.render();
+        return;
+      }
+      this.status = this.tr("asioPreparing");
+      this.render();
+      try {
+        const wav = await engine.bounce(this.project);
+        const session = ++this.asioSession;
+        const start = ticksToSeconds(this.position, this.project.tempo);
+        engine.setOutputMuted(true);
+        await engine.play(this.project, this.position);
+        this.playing = true;
+        this.status = this.tr("asioPlaying");
+        this.render();
+        void host.asioPlay({
+          driver: this.asioDriver,
+          wav,
+          start,
+          loop: this.project.cycle.enabled,
+        }).then(() => {
+          if (this.asioSession !== session) return;
+          void this.stopPlayback().then(() => this.render());
+        }).catch((error: unknown) => {
+          if (this.asioSession !== session) return;
+          this.status = error instanceof Error ? error.message : String(error);
+          void this.stopPlayback().then(() => this.render());
+        });
+      } catch (error) {
+        engine.setOutputMuted(false);
+        this.status = error instanceof Error ? error.message : String(error);
+        this.render();
+      }
+      return;
+    }
+    engine.setOutputMuted(false);
     await engine.play(this.project, this.position);
     this.playing = true;
     this.render();
@@ -1024,7 +1174,39 @@ class StudioApp {
     if (this.recording) {
       this.recording = false;
       const armed = this.project.tracks.find((track) => track.arm && track.type === "audio");
-      if (armed) {
+      if (armed && this.asioRecording) {
+        this.asioRecording = false;
+        const bytes = await host.asioRecordStop();
+        if (bytes.byteLength > 44) {
+          const pcm = decodeWav(bytes);
+          const recorded = {
+            wavBase64: bytesToBase64(bytes),
+            sampleRate: pcm.sampleRate,
+            duration: (pcm.samples[0]?.length ?? 0) / pcm.sampleRate,
+          };
+          this.commit(() => {
+            const length = Math.max(PPQ, secondsToTicks(recorded.duration, this.project.tempo));
+            const region = createRegion({
+              name: "Take",
+              start: engine.getRecordStartTick(),
+              length,
+              color: armed.color,
+              audio: {
+                name: "Take",
+                sampleRate: recorded.sampleRate,
+                channels: 2,
+                wavBase64: recorded.wavBase64,
+                offset: 0,
+                fadeIn: 0.01,
+                fadeOut: 0.02,
+                gain: 1,
+              },
+            });
+            armed.regions.push(region);
+            this.selectedRegionId = region.id;
+          });
+        }
+      } else if (armed) {
         const recorded = await engine.stopAudioRecord();
         if (recorded) {
           this.commit(() => {
@@ -1057,9 +1239,13 @@ class StudioApp {
     const armedMidi = this.project.tracks.find((track) => track.arm && track.type === "instrument") ?? this.track();
     if (armedMidi && armedMidi.type === "instrument" && !armedMidi.arm) armedMidi.arm = true;
     try {
-      if (armedAudio) await engine.startAudioRecord();
+      if (armedAudio && this.audioOut === "asio") {
+        engine.markRecordStart(this.position);
+        await host.asioRecordStart(this.asioDriver);
+        this.asioRecording = true;
+      } else if (armedAudio) await engine.startAudioRecord();
     } catch {
-      this.status = this.tr("micDenied");
+      this.status = this.audioOut === "asio" ? this.tr("asioMissing") : this.tr("micDenied");
     }
     if (this.countIn) {
       this.metronome = true;

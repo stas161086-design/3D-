@@ -45,4 +45,22 @@ describe("vst3 host", () => {
     const peak = instrument.samples[0].reduce((max, sample) => Math.max(max, Math.abs(sample)), 0);
     expect(peak).toBeGreaterThan(0.05);
   });
+
+  it("opens a plugin window and returns the edited parameters", () => {
+    if (!existsSync(host) || !existsSync(delay)) return;
+    const scanned = JSON.parse(run(["scan"])) as { name: string; classId: string; path: string }[];
+    const adelay = scanned.find((item) => item.name === "ADelay");
+    expect(adelay).toBeTruthy();
+    const opened = JSON.parse(run([
+      "editor",
+      "--plugin", adelay!.path,
+      "--class", adelay!.classId,
+      "--name", "ADelay",
+      "--params", "100=0.25",
+      "--hold-ms", "400",
+    ])) as { mode: string; params: { id: number; value: number }[] };
+    expect(opened.mode === "generic" || opened.mode === "plugin").toBe(true);
+    const delayParam = opened.params.find((param) => param.id === 100);
+    expect(delayParam?.value).toBeCloseTo(0.25, 2);
+  });
 });

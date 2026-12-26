@@ -9,6 +9,8 @@
 #include "pluginterfaces/vst/ivsteditcontroller.h"
 #include "pluginterfaces/vst/vstspeaker.h"
 
+#include "editor.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -403,6 +405,35 @@ int main(int argc, char** argv) {
     return std::string();
   };
   if (args[0] == "params") return cmdParams(value("--plugin"), value("--class"));
+  if (args[0] == "editor") {
+    Loaded loaded;
+    std::string error;
+    if (!loadPlugin(value("--plugin"), value("--class"), loaded, error)) {
+      std::cerr << error << "\n";
+      return 1;
+    }
+    if (!loaded.controller) {
+      std::cerr << "plugin has no controller\n";
+      return 1;
+    }
+    for (const auto& [id, param] : parseParams(value("--params"))) loaded.controller->setParamNormalized(id, param);
+    std::string mode;
+    const int holdMs = value("--hold-ms").empty() ? 0 : std::stoi(value("--hold-ms"));
+    if (!runPluginEditor(loaded.controller, value("--name").empty() ? "VST3" : value("--name"), holdMs, mode, error)) {
+      std::cerr << error << "\n";
+      return 1;
+    }
+    std::cout << "{\"mode\":\"" << mode << "\",\"params\":[";
+    const int32 count = loaded.controller->getParameterCount();
+    for (int32 i = 0; i < count; i++) {
+      ParameterInfo info{};
+      if (loaded.controller->getParameterInfo(i, info) != kResultOk) continue;
+      if (i) std::cout << ",";
+      std::cout << "{\"id\":" << info.id << ",\"value\":" << loaded.controller->getParamNormalized(info.id) << "}";
+    }
+    std::cout << "]}\n";
+    return 0;
+  }
   if (args[0] == "process" || args[0] == "render") {
     Loaded loaded;
     std::string error;
@@ -434,6 +465,6 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
-  std::cerr << "usage: argon-vst-host scan|params|process|render\n";
+  std::cerr << "usage: argon-vst-host scan|params|process|render|editor\n";
   return 1;
 }

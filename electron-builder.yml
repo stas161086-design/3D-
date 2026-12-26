@@ -11,6 +11,12 @@ extraResources:
     to: argon-vst-host.exe
   - from: native/vst-host/LICENSE-VST3.txt
     to: LICENSE-VST3.txt
+  - from: native/bin/win/argon-asio-host.exe
+    to: argon-asio-host.exe
+  - from: native/asio-sdk/LICENSE.txt
+    to: LICENSE-ASIO.txt
+  - from: native/asio-sdk/COPYING.GPL-3.0
+    to: COPYING.GPL-3.0
 win:
   target:
     - portable

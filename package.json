@@ -15,8 +15,10 @@
     "test": "vitest run",
     "build:vst": "bash scripts/build-vst-host.sh",
     "build:vst:win": "bash scripts/build-vst-host-win.sh",
-    "dist:win": "npm run build:vst:win && npm run build && electron-builder --win portable zip --x64",
-    "dist:win:nsis": "npm run build && electron-builder --win nsis portable zip --x64"
+    "build:asio": "bash scripts/build-asio-host.sh",
+    "build:asio:win": "bash scripts/build-asio-host-win.sh",
+    "dist:win": "npm run build:vst:win && npm run build:asio:win && npm run build && electron-builder --win portable zip --x64",
+    "dist:win:nsis": "npm run build:vst:win && npm run build:asio:win && npm run build && electron-builder --win nsis portable zip --x64"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

@@ -9,6 +9,14 @@ export interface ArgonHost {
   vstParams(payload: { path: string; classId: string }): Promise<string>;
   vstProcess(payload: { path: string; classId: string; params: Record<string, number>; wav: Uint8Array }): Promise<Uint8Array>;
   vstRender(payload: { path: string; classId: string; params: Record<string, number>; notes: string; seconds: number; sampleRate: number }): Promise<Uint8Array>;
+  vstEditor(payload: { path: string; classId: string; name: string; params: Record<string, number> }): Promise<string>;
+  asioAvailable(): Promise<boolean>;
+  asioList(): Promise<string>;
+  asioPanel(driver: string): Promise<string>;
+  asioPlay(payload: { driver: string; wav: Uint8Array; start: number; loop: boolean }): Promise<string>;
+  asioStop(): Promise<void>;
+  asioRecordStart(driver: string): Promise<void>;
+  asioRecordStop(): Promise<Uint8Array>;
 }
 
 declare global {
@@ -62,4 +70,12 @@ export const host: ArgonHost = window.argonHost ?? {
   async vstParams() { return "[]"; },
   async vstProcess() { throw new Error("VST3 host is available in the Windows app"); },
   async vstRender() { throw new Error("VST3 host is available in the Windows app"); },
+  async vstEditor() { throw new Error("VST3 host is available in the Windows app"); },
+  async asioAvailable() { return false; },
+  async asioList() { return "[]"; },
+  async asioPanel() { throw new Error("ASIO is available in the Windows app"); },
+  async asioPlay() { throw new Error("ASIO is available in the Windows app"); },
+  async asioStop() { return; },
+  async asioRecordStart() { throw new Error("ASIO is available in the Windows app"); },
+  async asioRecordStop() { return new Uint8Array(); },
 };

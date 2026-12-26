@@ -29,13 +29,14 @@ fi
 x86_64-w64-mingw32-g++ -std=c++17 -O2 -static -static-libgcc -static-libstdc++ \
   -I"$SDK" \
   "$ROOT/native/vst-host/main.cpp" \
+  "$ROOT/native/vst-host/editor_win.cpp" \
   "$SDK/public.sdk/source/vst/hosting/plugprovider.cpp" \
   "$SDK/public.sdk/source/vst/hosting/module_win32.cpp" \
   "$BUILD/lib/Release/libsdk_hosting.a" \
   "$BUILD/lib/Release/libsdk_common.a" \
   "$BUILD/lib/Release/libbase.a" \
   "$BUILD/lib/Release/libpluginterfaces.a" \
-  -lole32 -lshell32 -lshlwapi -luuid -ladvapi32 \
+  -lole32 -lshell32 -lshlwapi -luuid -ladvapi32 -lgdi32 -luser32 \
   -o "$OUT/argon-vst-host.exe"
 
 echo "built $OUT/argon-vst-host.exe"
