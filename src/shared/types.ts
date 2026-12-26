@@ -223,6 +223,12 @@ export interface CycleRange {
   end: number;
 }
 
+export interface EngineSettings {
+  sampleRate: 44100 | 48000;
+  polyphony: number;
+  lookaheadMs: number;
+}
+
 export interface Project {
   version: 1;
   name: string;
@@ -237,6 +243,7 @@ export interface Project {
   markers: Marker[];
   keyRoot: number;
   keyMode: "major" | "minor";
+  engine: EngineSettings;
 }
 
 export interface TransportState {
