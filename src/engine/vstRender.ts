@@ -1,12 +1,17 @@
 import { host } from "../host";
+import { normalizeEngineSettings } from "../core/settings";
+import { expandMidiNotes } from "../shared/midiFx";
 import { projectDuration } from "../shared/project";
 import { ticksToSeconds } from "../shared/time";
 import type { EffectSlot, Project, Region, Track, VstPluginRef } from "../shared/types";
 import { decodeWav, encodeWav } from "../shared/wav";
 import { createEffect } from "./effects";
 
-const SAMPLE_RATE = 44100;
 const TAIL_SECONDS = 2;
+
+function sampleRateOf(project: Project): number {
+  return normalizeEngineSettings(project.engine).sampleRate;
+}
 
 export function trackUsesVst(track: Track): boolean {
   return Boolean(track.vst) || track.inserts.some((slot) => slot.enabled && slot.type === "vst" && slot.vst);
@@ -21,15 +26,16 @@ function paramsOf(plugin: VstPluginRef): Record<string, number> {
 }
 
 function collectNotes(project: Project, track: Track, extra: Region[]): string {
+  const sampleRate = sampleRateOf(project);
   const lines: string[] = [];
   for (const region of [...track.regions, ...extra]) {
     const loops = Math.max(1, region.loopCount);
     for (let loop = 0; loop < loops; loop++) {
       const origin = region.start + loop * region.length;
-      for (const note of region.notes) {
+      for (const note of expandMidiNotes(region.notes, track.midiFx)) {
         if (note.start >= region.length) continue;
-        const start = Math.round(ticksToSeconds(origin + note.start, project.tempo) * SAMPLE_RATE);
-        const length = Math.max(1, Math.round(ticksToSeconds(Math.min(note.length, region.length - note.start), project.tempo) * SAMPLE_RATE));
+        const start = Math.round(ticksToSeconds(origin + note.start, project.tempo) * sampleRate);
+        const length = Math.max(1, Math.round(ticksToSeconds(Math.min(note.length, region.length - note.start), project.tempo) * sampleRate));
         lines.push(`${start} ${length} ${note.pitch} ${(note.velocity / 127).toFixed(3)}`);
       }
     }
@@ -73,7 +79,7 @@ async function applyBuiltin(bytes: Uint8Array, slot: EffectSlot): Promise<Uint8A
 async function applyInserts(bytes: Uint8Array, inserts: EffectSlot[]): Promise<Uint8Array> {
   let current = bytes;
   let padded = false;
-  for (const slot of inserts.slice(0, 4)) {
+  for (const slot of inserts.slice(0, 8)) {
     if (!slot.enabled) continue;
     if (slot.type === "vst" && slot.vst) {
       if (!padded) {
@@ -99,6 +105,7 @@ export async function renderVstTrack(
   dry: (seconds: number, sampleRate: number) => Promise<Uint8Array>,
   extraRegions: Region[] = [],
 ): Promise<Uint8Array> {
+  const sampleRate = sampleRateOf(project);
   const seconds = ticksToSeconds(projectDuration(project), project.tempo) + TAIL_SECONDS;
   let wav: Uint8Array;
   if (track.vst) {
@@ -108,22 +115,22 @@ export async function renderVstTrack(
       params: paramsOf(track.vst),
       notes: collectNotes(project, track, extraRegions),
       seconds,
-      sampleRate: SAMPLE_RATE,
+      sampleRate,
     }));
   } else {
-    wav = await dry(seconds, SAMPLE_RATE);
+    wav = await dry(seconds, sampleRate);
   }
   return applyInserts(wav, track.inserts);
 }
 
-export async function renderVstNote(plugin: VstPluginRef, pitch: number, velocity: number): Promise<Uint8Array> {
-  const length = Math.round(0.45 * SAMPLE_RATE);
+export async function renderVstNote(plugin: VstPluginRef, pitch: number, velocity: number, sampleRate = 44100): Promise<Uint8Array> {
+  const length = Math.round(0.45 * sampleRate);
   return new Uint8Array(await host.vstRender({
     path: plugin.path,
     classId: plugin.classId,
     params: paramsOf(plugin),
     notes: `0 ${length} ${pitch} ${(velocity / 127).toFixed(3)}`,
     seconds: 1.2,
-    sampleRate: SAMPLE_RATE,
+    sampleRate,
   }));
 }

@@ -2,19 +2,33 @@ import { bufferFromWav } from "./buffers";
 import { createEffect, type EffectNode } from "./effects";
 import { isDrumKind, needsSample, renderDrum, renderTone } from "./tones";
 import { playClick, playDrum, playRendered, playSampler, playSynth, type VoiceHandle } from "./voices";
+import { cycleWindows, displayTick, linearTick } from "../core/clock";
+import { channelLevel, graphKey } from "../core/mixPlan";
+import { normalizeEngineSettings } from "../core/settings";
+import { pruneVoices, voicesToSteal } from "../core/voicePool";
 import { expandMidiNotes } from "../shared/midiFx";
 import { projectDuration, trackAudible } from "../shared/project";
 import { PPQ, secondsToTicks, ticksToSeconds } from "../shared/time";
-import type { AuxBus, EffectSlot, Project, Region, Track } from "../shared/types";
+import type { EffectSlot, Project, Region, Track } from "../shared/types";
 import { encodeWav } from "../shared/wav";
 
 interface ChannelGraph {
   input: GainNode;
   inserts: EffectNode[];
+  insertIds: string[];
   volume: GainNode;
   panner: StereoPannerNode;
   analyser: AnalyserNode;
   sendGains: Map<string, GainNode>;
+}
+
+export interface EngineStatus {
+  sampleRate: number;
+  voices: number;
+  polyphony: number;
+  lookaheadMs: number;
+  rebuilds: number;
+  playing: boolean;
 }
 
 interface ScheduledVoice {
@@ -54,6 +68,10 @@ export class AudioEngine {
   private vstWav = new Map<string, string>();
   private vstSources: AudioBufferSourceNode[] = [];
   private outputMuted = false;
+  private builtKey: string | null = null;
+  private rebuilds = 0;
+  private masterInserts: EffectNode[] = [];
+  private masterInsertIds: string[] = [];
   onEnded: (() => void) | null = null;
 
   setOutputMuted(muted: boolean): void {
@@ -75,9 +93,29 @@ export class AudioEngine {
   }
 
   async ensure(): Promise<AudioContext> {
-    if (!this.ctx) this.ctx = new AudioContext();
+    const sampleRate = this.project ? normalizeEngineSettings(this.project.engine).sampleRate : 44100;
+    if (this.ctx && !this.playing && this.ctx.sampleRate !== sampleRate) {
+      await this.ctx.close();
+      this.ctx = null;
+      this.builtKey = null;
+      this.samplerBuffers.clear();
+      this.audioBuffers.clear();
+    }
+    if (!this.ctx) this.ctx = new AudioContext({ sampleRate });
     if (this.ctx.state === "suspended") await this.ctx.resume();
     return this.ctx;
+  }
+
+  status(): EngineStatus {
+    const settings = normalizeEngineSettings(this.project?.engine);
+    return {
+      sampleRate: this.ctx?.sampleRate ?? settings.sampleRate,
+      voices: this.voices.length,
+      polyphony: settings.polyphony,
+      lookaheadMs: settings.lookaheadMs,
+      rebuilds: this.rebuilds,
+      playing: this.playing,
+    };
   }
 
   get currentTime(): number {
@@ -88,25 +126,32 @@ export class AudioEngine {
     return this.playing;
   }
 
-  positionTicks(project: Project): number {
+  linearTicks(project: Project): number {
     if (!this.playing || !this.ctx) return this.startTick;
-    const elapsed = this.ctx.currentTime - this.startCtxTime;
-    let tick = this.startTick + secondsToTicks(elapsed, project.tempo);
-    if (project.cycle.enabled && project.cycle.end > project.cycle.start) {
-      const length = project.cycle.end - project.cycle.start;
-      if (tick >= project.cycle.end) {
-        const over = tick - project.cycle.start;
-        tick = project.cycle.start + (over % length);
-      }
-    }
-    return tick;
+    return linearTick(this.startTick, this.ctx.currentTime - this.startCtxTime, project.tempo);
+  }
+
+  positionTicks(project: Project): number {
+    return displayTick(this.linearTicks(project), project.cycle);
   }
 
   async setProject(project: Project): Promise<void> {
+    await this.sync(project);
+  }
+
+  async sync(project: Project): Promise<void> {
+    project.engine = normalizeEngineSettings(project.engine);
     this.project = project;
     const ctx = await this.ensure();
     await this.preload(project, ctx);
-    this.rebuild(project);
+    const key = graphKey(project, this.vstWav.keys());
+    if (key !== this.builtKey || !this.masterGain || this.channels.size !== project.tracks.length) {
+      this.rebuild(project);
+      this.builtKey = key;
+      this.rebuilds += 1;
+    } else {
+      this.applyMix(project);
+    }
   }
 
   setMetronome(on: boolean): void {
@@ -135,7 +180,7 @@ export class AudioEngine {
   }
 
   async play(project: Project, fromTick: number): Promise<void> {
-    await this.setProject(project);
+    await this.sync(project);
     if (!this.ctx) return;
     this.stopVoices();
     this.playing = true;
@@ -148,7 +193,7 @@ export class AudioEngine {
     this.timer = window.setInterval(() => {
       if (!this.project || !this.playing) return;
       this.scheduleAhead(this.project);
-      const pos = this.positionTicks(this.project);
+      const pos = this.linearTicks(this.project);
       if (!this.project.cycle.enabled && pos >= projectDuration(this.project) + PPQ) {
         this.stop();
         this.onEnded?.();
@@ -283,7 +328,7 @@ export class AudioEngine {
   async bounce(project: Project): Promise<Uint8Array> {
     const durationTicks = projectDuration(project);
     const seconds = ticksToSeconds(durationTicks, project.tempo) + 1.2;
-    const sampleRate = 44100;
+    const sampleRate = normalizeEngineSettings(project.engine).sampleRate;
     const offline = new OfflineAudioContext(2, Math.ceil(seconds * sampleRate), sampleRate);
     await this.preload(project, offline);
     const master = offline.createGain();
@@ -416,12 +461,17 @@ export class AudioEngine {
     this.applyMasterGain();
     this.masterAnalyser = this.ctx.createAnalyser();
     this.masterAnalyser.fftSize = 512;
+    this.masterInserts.forEach((fx) => fx.dispose());
+    this.masterInserts = [];
+    this.masterInsertIds = [];
     let masterNode: AudioNode = this.masterGain;
     for (const slot of project.master.inserts.slice(0, 8)) {
       if (!slot.enabled) continue;
       const fx = createEffect(this.ctx, slot);
       masterNode.connect(fx.input);
       masterNode = fx.output;
+      this.masterInserts.push(fx);
+      this.masterInsertIds.push(slot.id);
     }
     masterNode.connect(this.masterAnalyser);
     this.masterAnalyser.connect(this.ctx.destination);
@@ -433,8 +483,7 @@ export class AudioEngine {
     }
 
     for (const track of project.tracks) {
-      const audible = trackAudible(project, track);
-      const graph = this.makeChannel(this.vstWav.has(track.id) ? [] : track.inserts, audible ? track.volume : 0, track.pan, false);
+      const graph = this.makeChannel(this.vstWav.has(track.id) ? [] : track.inserts, channelLevel(project, track), track.pan, false);
       graph.panner.connect(this.masterGain);
       for (const send of track.sends) {
         const aux = this.auxChannels.get(send.auxId);
@@ -471,7 +520,51 @@ export class AudioEngine {
     node.connect(volumeNode);
     volumeNode.connect(panner);
     panner.connect(analyser);
-    return { input, inserts: built, volume: volumeNode, panner, analyser, sendGains: new Map() };
+    return {
+      input,
+      inserts: built,
+      insertIds: inserts.slice(0, 8).filter((slot) => slot.enabled).map((slot) => slot.id),
+      volume: volumeNode,
+      panner,
+      analyser,
+      sendGains: new Map(),
+    };
+  }
+
+  private applyMix(project: Project): void {
+    if (!this.ctx || !this.masterGain) return;
+    this.applyMasterGain();
+    project.master.inserts.slice(0, 8).filter((slot) => slot.enabled).forEach((slot, index) => {
+      if (this.masterInsertIds[index] === slot.id) this.masterInserts[index]?.update(slot);
+    });
+    for (const aux of project.auxes) {
+      const graph = this.auxChannels.get(aux.id);
+      if (!graph) continue;
+      graph.volume.gain.setTargetAtTime(aux.mute ? 0 : aux.volume, this.ctx.currentTime, 0.01);
+      graph.panner.pan.setTargetAtTime(aux.pan, this.ctx.currentTime, 0.01);
+      aux.inserts.slice(0, 8).filter((slot) => slot.enabled).forEach((slot, index) => {
+        if (graph.insertIds[index] === slot.id) graph.inserts[index]?.update(slot);
+      });
+    }
+    for (const track of project.tracks) {
+      const graph = this.channels.get(track.id);
+      if (!graph) continue;
+      if (!this.playing || track.automationVolume.length === 0) {
+        graph.volume.gain.setTargetAtTime(channelLevel(project, track), this.ctx.currentTime, 0.01);
+      }
+      if (!this.playing || track.automationPan.length === 0) {
+        graph.panner.pan.setTargetAtTime(track.pan, this.ctx.currentTime, 0.01);
+      }
+      for (const send of track.sends) {
+        const gain = graph.sendGains.get(send.auxId);
+        if (gain) gain.gain.setTargetAtTime(send.amount, this.ctx.currentTime, 0.01);
+      }
+      const inserts = this.vstWav.has(track.id) ? [] : track.inserts;
+      inserts.slice(0, 8).filter((slot) => slot.enabled).forEach((slot, index) => {
+        if (graph.insertIds[index] === slot.id) graph.inserts[index]?.update(slot);
+      });
+      if (this.playing) this.applyAutomation(project, track, graph);
+    }
   }
 
   private applyAutomation(project: Project, track: Track, graph: ChannelGraph): void {
@@ -495,11 +588,13 @@ export class AudioEngine {
 
   private scheduleAhead(project: Project): void {
     if (!this.ctx || !this.playing) return;
-    const horizon = this.positionTicks(project) + secondsToTicks(0.18, project.tempo);
+    const lookahead = normalizeEngineSettings(project.engine).lookaheadMs / 1000;
+    const horizon = this.linearTicks(project) + secondsToTicks(lookahead, project.tempo);
     const from = this.scheduledUntil;
     const to = Math.max(from, horizon);
     this.scheduleRange(project, from, to);
     this.scheduledUntil = to;
+    this.voices = pruneVoices(this.voices, this.ctx.currentTime);
     for (const track of project.tracks) {
       const graph = this.channels.get(track.id);
       if (graph) this.applyAutomation(project, track, graph);
@@ -508,21 +603,7 @@ export class AudioEngine {
 
   private scheduleRange(project: Project, from: number, to: number): void {
     if (!this.ctx) return;
-    const cycle = project.cycle.enabled && project.cycle.end > project.cycle.start;
-    const windows: { start: number; end: number; shift: number }[] = [];
-    if (!cycle) windows.push({ start: from, end: to, shift: 0 });
-    else {
-      let cursor = from;
-      let guard = 0;
-      while (cursor < to && guard++ < 8) {
-        const length = project.cycle.end - project.cycle.start;
-        const local = project.cycle.start + ((cursor - project.cycle.start) % length + length) % length;
-        const room = project.cycle.end - local;
-        const span = Math.min(room, to - cursor);
-        windows.push({ start: local, end: local + span, shift: cursor - local });
-        cursor += span;
-      }
-    }
+    const windows = cycleWindows(project.cycle, from, to);
 
     for (const window of windows) {
       if (this.metronome) this.scheduleClicks(project, window.start, window.end, window.shift);
@@ -689,7 +770,17 @@ export class AudioEngine {
       const samples = renderTone(track.instrument, pitch, velocity, duration, ctx.sampleRate, tone, sample);
       handle = playRendered(ctx, dest, samples, when);
     }
-    if (ctx === this.ctx) this.voices.push({ handle, end: when + duration + 1 });
+    if (ctx === this.ctx) {
+      const limit = normalizeEngineSettings(this.project?.engine).polyphony;
+      this.voices = pruneVoices(this.voices, ctx.currentTime);
+      const stolen = voicesToSteal(this.voices, limit);
+      for (const voice of stolen) voice.handle.stop(ctx.currentTime);
+      if (stolen.length > 0) {
+        const dropped = new Set(stolen);
+        this.voices = this.voices.filter((voice) => !dropped.has(voice));
+      }
+      this.voices.push({ handle, end: when + duration + 1 });
+    }
   }
 
   private stopVoices(): void {

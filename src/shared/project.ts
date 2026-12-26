@@ -1,5 +1,6 @@
 import { uid } from "./ids";
 import { defaultProgression } from "./chords";
+import { DEFAULT_ENGINE_SETTINGS, normalizeEngineSettings } from "../core/settings";
 import { DEFAULT_MIDI_FX } from "./midiFx";
 import { INSTRUMENT_PRESETS, makeEffect, presetById } from "./presets";
 import { PPQ, ticksPerBar } from "./time";
@@ -75,6 +76,7 @@ export function createEmptyProject(name = "Новый проект"): Project {
     markers: [],
     keyRoot: 0,
     keyMode: "major",
+    engine: { ...DEFAULT_ENGINE_SETTINGS },
   };
 }
 
@@ -187,6 +189,7 @@ export function parseProject(text: string): Project {
   data.markers ??= [];
   data.keyRoot ??= 0;
   data.keyMode ??= "major";
+  data.engine = normalizeEngineSettings(data.engine);
   return data;
 }
 

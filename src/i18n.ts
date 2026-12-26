@@ -143,6 +143,11 @@ const dict = {
     utility: "Служебные",
     undo: "Отмена",
     redo: "Повтор",
+    engine: "Движок",
+    sampleRate: "Частота",
+    polyphony: "Голоса",
+    lookahead: "Запас",
+    engineHint: "Ядро держит проект, движок играет микс без пересборки на каждом фейдере.",
   },
   en: {
     app: "Argon Studio",
@@ -286,6 +291,11 @@ const dict = {
     utility: "Utility",
     undo: "Undo",
     redo: "Redo",
+    engine: "Engine",
+    sampleRate: "Sample rate",
+    polyphony: "Voices",
+    lookahead: "Lookahead",
+    engineHint: "The core holds the project. The engine updates the mix without rebuilding on every fader.",
   },
 } as const;
 

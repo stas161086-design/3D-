@@ -1,9 +1,9 @@
+import { StudioCore } from "./core/studioCore";
 import { engine } from "./engine/audioEngine";
 import { projectUsesVst, renderVstNote, renderVstTrack, trackUsesVst } from "./engine/vstRender";
 import { host } from "./host";
 import { t, type MessageKey } from "./i18n";
 import { generateDrumPart, type DrumStyle } from "./shared/drumGen";
-import { History } from "./shared/history";
 import { uid } from "./shared/ids";
 import { encodeMidi, parseMidi } from "./shared/midiFile";
 import { isDrumKind, needsSample } from "./engine/tones";
@@ -78,8 +78,10 @@ export function mountApp(root: HTMLElement): void {
 }
 
 class StudioApp {
-  private project: Project = createDemoProject();
-  private history = new History();
+  private core = new StudioCore(createDemoProject());
+  private get project(): Project { return this.core.project; }
+  private set project(value: Project) { this.core.load(value); }
+  private get history() { return this.core.history; }
   private locale: Locale = "ru";
   private selectedTrackId: string | null = this.project.tracks[0]?.id ?? null;
   private selectedRegionId: string | null = this.project.tracks[0]?.regions[0]?.id ?? null;
@@ -131,7 +133,7 @@ class StudioApp {
       engine.setOutputMuted(false);
       this.render();
     };
-    void engine.setProject(this.project);
+    void engine.sync(this.project);
     void this.scanVst();
     void this.refreshAsio();
   }
@@ -149,12 +151,15 @@ class StudioApp {
   }
 
   private commit(mutator: () => void): void {
-    this.history.snapshot(this.project);
-    mutator();
+    this.core.commit(mutator);
     this.vstReady = false;
     engine.clearVstRenders();
-    void engine.setProject(this.project);
+    void engine.sync(this.project);
     this.render();
+  }
+
+  private syncMix(): void {
+    void engine.sync(this.project);
   }
 
   private tick(): void {
@@ -167,6 +172,11 @@ class StudioApp {
     if (this.tab === "auto") this.drawAuto();
     if (this.tab === "mixer") this.drawMeters();
     if (this.tab === "score") this.drawScore();
+    const engineStatus = this.root.querySelector("[data-engine-status]");
+    if (engineStatus) {
+      const status = engine.status();
+      engineStatus.textContent = `${status.sampleRate} Hz · ${status.voices}/${status.polyphony} · ${status.lookaheadMs} ms`;
+    }
   }
 
   private render(): void {
@@ -240,7 +250,24 @@ class StudioApp {
               <button data-act="asio-panel">${this.tr("asioPanel")}</button>
             </div>
             <div class="help">${this.asioNote || this.tr("asioHint")}</div>
-            <div class="help">${this.tr("device")}<br>${this.tr("buffer")}</div>
+            <h2>${this.tr("engine")}</h2>
+            <div class="field"><label>${this.tr("sampleRate")}</label>
+              <select data-engine-rate>
+                <option value="44100" ${this.project.engine.sampleRate === 44100 ? "selected" : ""}>44100</option>
+                <option value="48000" ${this.project.engine.sampleRate === 48000 ? "selected" : ""}>48000</option>
+              </select>
+            </div>
+            <div class="field"><label>${this.tr("polyphony")}</label>
+              <select data-engine-poly>
+                ${[8, 16, 32, 64].map((value) => `<option value="${value}" ${this.project.engine.polyphony === value ? "selected" : ""}>${value}</option>`).join("")}
+              </select>
+            </div>
+            <div class="field"><label>${this.tr("lookahead")}</label>
+              <select data-engine-look>
+                ${[80, 180, 300].map((value) => `<option value="${value}" ${this.project.engine.lookaheadMs === value ? "selected" : ""}>${value}</option>`).join("")}
+              </select>
+            </div>
+            <div class="help" data-engine-status>${this.tr("engineHint")}</div>
           </aside>
           <section class="center">
             <div class="tracks">
@@ -593,11 +620,23 @@ class StudioApp {
       const slot = track?.inserts.find((item) => item.id === el.dataset.fxParam);
       if (!track || !slot || !el.dataset.fxKey) return;
       slot.params[el.dataset.fxKey] = Number(el.value);
-      void engine.setProject(this.project);
+      this.syncMix();
     }));
     this.root.querySelector<HTMLInputElement>("[data-tempo]")?.addEventListener("change", (event) => {
       const value = Number((event.target as HTMLInputElement).value);
       this.commit(() => { this.project.tempo = clamp(value, 40, 220); });
+    });
+    this.root.querySelector<HTMLSelectElement>("[data-engine-rate]")?.addEventListener("change", (event) => {
+      const sampleRate = Number((event.target as HTMLSelectElement).value) === 48000 ? 48000 : 44100;
+      this.commit(() => this.core.setEngine({ sampleRate }));
+    });
+    this.root.querySelector<HTMLSelectElement>("[data-engine-poly]")?.addEventListener("change", (event) => {
+      this.core.setEngine({ polyphony: Number((event.target as HTMLSelectElement).value) });
+      this.syncMix();
+    });
+    this.root.querySelector<HTMLSelectElement>("[data-engine-look]")?.addEventListener("change", (event) => {
+      this.core.setEngine({ lookaheadMs: Number((event.target as HTMLSelectElement).value) });
+      this.syncMix();
     });
     this.root.querySelector<HTMLSelectElement>("[data-audio-out]")?.addEventListener("change", (event) => {
       this.audioOut = (event.target as HTMLSelectElement).value === "asio" ? "asio" : "system";
@@ -619,11 +658,11 @@ class StudioApp {
   private bindMixer(): void {
     this.root.querySelectorAll<HTMLInputElement>("[data-vol]").forEach((el) => el.addEventListener("input", () => {
       const track = findTrack(this.project, el.dataset.vol ?? null);
-      if (track) { track.volume = Number(el.value); void engine.setProject(this.project); }
+      if (track) { track.volume = Number(el.value); this.syncMix(); }
     }));
     this.root.querySelectorAll<HTMLInputElement>("[data-pan]").forEach((el) => el.addEventListener("input", () => {
       const track = findTrack(this.project, el.dataset.pan ?? null);
-      if (track) { track.pan = Number(el.value); void engine.setProject(this.project); }
+      if (track) { track.pan = Number(el.value); this.syncMix(); }
     }));
     this.root.querySelectorAll<HTMLSelectElement>("[data-fx]").forEach((el) => el.addEventListener("change", () => {
       const track = findTrack(this.project, el.dataset.fx ?? null);
@@ -637,15 +676,15 @@ class StudioApp {
       const existing = track.sends.find((send) => send.auxId === auxId);
       if (existing) existing.amount = Number(el.value);
       else track.sends.push({ auxId, amount: Number(el.value) });
-      void engine.setProject(this.project);
+      this.syncMix();
     }));
     this.root.querySelectorAll<HTMLInputElement>("[data-aux-vol]").forEach((el) => el.addEventListener("input", () => {
       const aux = this.project.auxes.find((item) => item.id === el.dataset.auxVol);
-      if (aux) { aux.volume = Number(el.value); void engine.setProject(this.project); }
+      if (aux) { aux.volume = Number(el.value); this.syncMix(); }
     }));
     this.root.querySelector<HTMLInputElement>("[data-master]")?.addEventListener("input", (event) => {
       this.project.master.volume = Number((event.target as HTMLInputElement).value);
-      void engine.setProject(this.project);
+      this.syncMix();
     });
   }
 
@@ -656,20 +695,20 @@ class StudioApp {
       if (track) this.commit(() => { track.name = (event.target as HTMLInputElement).value; });
     });
     this.root.querySelector<HTMLInputElement>("[data-insp-vol]")?.addEventListener("input", (event) => {
-      if (track) { track.volume = Number((event.target as HTMLInputElement).value); void engine.setProject(this.project); }
+      if (track) { track.volume = Number((event.target as HTMLInputElement).value); this.syncMix(); }
     });
     this.root.querySelector<HTMLInputElement>("[data-insp-pan]")?.addEventListener("input", (event) => {
-      if (track) { track.pan = Number((event.target as HTMLInputElement).value); void engine.setProject(this.project); }
+      if (track) { track.pan = Number((event.target as HTMLInputElement).value); this.syncMix(); }
     });
     this.root.querySelector<HTMLInputElement>("[data-tone-color]")?.addEventListener("input", (event) => {
       if (!track) return;
       track.tone = { ...(track.tone ?? { mode: 0, color: 0.5, motion: 0.3 }), color: Number((event.target as HTMLInputElement).value) };
-      void engine.setProject(this.project);
+      this.syncMix();
     });
     this.root.querySelector<HTMLInputElement>("[data-tone-motion]")?.addEventListener("input", (event) => {
       if (!track) return;
       track.tone = { ...(track.tone ?? { mode: 0, color: 0.5, motion: 0.3 }), motion: Number((event.target as HTMLInputElement).value) };
-      void engine.setProject(this.project);
+      this.syncMix();
     });
     if (!region) return;
     this.root.querySelector<HTMLInputElement>("[data-region-name]")?.addEventListener("change", (event) => {
@@ -722,7 +761,7 @@ class StudioApp {
             window.removeEventListener("pointermove", move);
             window.removeEventListener("pointerup", up);
             this.history.snapshot(this.project);
-            void engine.setProject(this.project);
+            void engine.sync(this.project);
             this.render();
           };
           window.addEventListener("pointermove", move);
@@ -780,7 +819,7 @@ class StudioApp {
         const up = () => {
           window.removeEventListener("pointermove", move);
           window.removeEventListener("pointerup", up);
-          void engine.setProject(this.project);
+          void engine.sync(this.project);
         };
         window.addEventListener("pointermove", move);
         window.addEventListener("pointerup", up);
@@ -884,7 +923,7 @@ class StudioApp {
       this.position = 0;
       this.vstReady = false;
       engine.clearVstRenders();
-      void engine.setProject(this.project);
+      void engine.sync(this.project);
       this.render();
     } else if (action === "demo") {
       this.project = createDemoProject();
@@ -893,7 +932,7 @@ class StudioApp {
       this.history.clear();
       this.vstReady = false;
       engine.clearVstRenders();
-      void engine.setProject(this.project);
+      void engine.sync(this.project);
       this.render();
     } else if (action === "save") {
       await host.saveProject(this.project.name, serializeProject(this.project));
@@ -908,17 +947,15 @@ class StudioApp {
       this.status = this.tr("opened");
       this.vstReady = false;
       engine.clearVstRenders();
-      void engine.setProject(this.project);
+      void engine.sync(this.project);
       this.render();
     } else if (action === "import") await this.importFile();
     else if (action === "export") await this.exportWav();
     else if (action === "midi") await this.exportMidi();
     else if (action === "undo") {
-      const prev = this.history.undo(this.project);
-      if (prev) { this.project = prev; this.vstReady = false; engine.clearVstRenders(); void engine.setProject(this.project); this.render(); }
+      if (this.core.undo()) { this.vstReady = false; engine.clearVstRenders(); void engine.sync(this.project); this.render(); }
     } else if (action === "redo") {
-      const next = this.history.redo(this.project);
-      if (next) { this.project = next; this.vstReady = false; engine.clearVstRenders(); void engine.setProject(this.project); this.render(); }
+      if (this.core.redo()) { this.vstReady = false; engine.clearVstRenders(); void engine.sync(this.project); this.render(); }
     } else if (action === "play") await this.togglePlay();
     else if (action === "record") await this.toggleRecord();
     else if (action === "metro") { this.metronome = !this.metronome; engine.setMetronome(this.metronome); this.render(); }
@@ -1196,7 +1233,7 @@ class StudioApp {
       renders.set(track.id, bytesToBase64(wav));
     }
     engine.setVstRenders(renders);
-    await engine.setProject(this.project);
+    await engine.sync(this.project);
     this.vstReady = true;
     this.status = "";
   }
@@ -1208,8 +1245,8 @@ class StudioApp {
       return;
     }
     try {
-      const wav = await renderVstNote(track.vst, pitch, velocity);
-      if (!this.vstReady) await engine.setProject(this.project);
+      const wav = await renderVstNote(track.vst, pitch, velocity, this.project.engine.sampleRate);
+      if (!this.vstReady) await engine.sync(this.project);
       await engine.playPreviewWav(track, bytesToBase64(wav));
     } catch (error) {
       this.status = error instanceof Error ? error.message : String(error);
@@ -1599,7 +1636,7 @@ class StudioApp {
     }
     region.notes.push(createNote(pitch, Math.max(0, start), length, held.velocity));
     this.selectedRegionId = region.id;
-    void engine.setProject(this.project);
+    void engine.sync(this.project);
     this.drawPiano();
   }
 
