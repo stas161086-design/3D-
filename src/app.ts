@@ -7,7 +7,9 @@ import { History } from "./shared/history";
 import { uid } from "./shared/ids";
 import { encodeMidi, parseMidi } from "./shared/midiFile";
 import { isDrumKind, needsSample } from "./engine/tones";
-import { FAMILY_ORDER, INSTRUMENT_PRESETS, makeEffect, presetById } from "./shared/presets";
+import { CHORD_QUALITIES, chordLabel, NOTE_NAMES } from "./shared/chords";
+import { generateSessionPart } from "./shared/sessionGen";
+import { EFFECT_TYPES, FAMILY_ORDER, INSTRUMENT_PRESETS, makeEffect, presetById } from "./shared/presets";
 import { generateBassPart, generateChordPart } from "./shared/partGen";
 import {
   createDemoProject,
@@ -23,10 +25,10 @@ import {
 } from "./shared/project";
 import { GRID, quantizeNotes } from "./shared/quantize";
 import { clamp, formatPosition, PPQ, secondsToTicks, ticksPerBar, ticksToSeconds } from "./shared/time";
-import type { EffectType, Locale, NoteEvent, Project, Region, Track, VstParamInfo, VstPluginRef, VstScanItem } from "./shared/types";
+import type { ChordQuality, EffectType, Locale, NoteEvent, Project, Region, SessionRole, Track, VstParamInfo, VstPluginRef, VstScanItem } from "./shared/types";
 import { base64ToBytes, bytesToBase64, decodeWav } from "./shared/wav";
 
-type EditorTab = "piano" | "steps" | "mixer" | "loops" | "audio" | "auto" | "drums";
+type EditorTab = "piano" | "steps" | "mixer" | "loops" | "audio" | "auto" | "drums" | "session" | "events" | "score" | "smart";
 
 interface HeldNote {
   pitch: number;
@@ -38,6 +40,22 @@ const PX_PER_BAR = 160;
 const KEYBOARD: Record<string, number> = {
   a: 60, w: 61, s: 62, e: 63, d: 64, f: 65, t: 66, g: 67, y: 68, h: 69, u: 70, j: 71, k: 72,
 };
+
+function fxMin(key: string): number {
+  if (key === "threshold" || key === "low" || key === "mid" || key === "high") return key === "threshold" ? -60 : -18;
+  if (key === "hp" || key === "lp" || key === "midFreq" || key === "freq" || key === "cutoff" || key === "tone" && false) return 20;
+  return 0;
+}
+
+function fxMax(key: string, value: number): number {
+  if (["hp", "lp", "midFreq", "freq", "cutoff", "depth"].includes(key) && value > 2) return Math.max(2000, value * 1.5);
+  if (key === "tone" && value > 2) return 8000;
+  if (key === "threshold") return 0;
+  if (key === "low" || key === "mid" || key === "high") return 18;
+  if (key === "ratio" || key === "bits") return 16;
+  if (key === "width") return 2;
+  return Math.max(1, value * 2 || 1);
+}
 
 function escapeHtml(text: string): string {
   return text.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[char] ?? char);
@@ -80,6 +98,9 @@ class StudioApp {
   private drumStyle: DrumStyle = "pop";
   private drumComplexity = 0.45;
   private drumLoudness = 0.7;
+  private sessionRole: SessionRole = "keys";
+  private sessionIntensity = 0.7;
+  private tapTimes: number[] = [];
   private raf = 0;
   private vstPlugins: VstScanItem[] = [];
   private vstParams = new Map<string, VstParamInfo[]>();
@@ -145,6 +166,7 @@ class StudioApp {
     if (this.tab === "audio") this.drawWave();
     if (this.tab === "auto") this.drawAuto();
     if (this.tab === "mixer") this.drawMeters();
+    if (this.tab === "score") this.drawScore();
   }
 
   private render(): void {
@@ -169,6 +191,15 @@ class StudioApp {
           <button data-act="metro" class="${this.metronome ? "active" : ""}">${this.tr("metronome")}</button>
           <button data-act="cycle" class="${this.project.cycle.enabled ? "active" : ""}">${this.tr("cycle")}</button>
           <button data-act="count" class="${this.countIn ? "active" : ""}">${this.tr("countIn")}</button>
+          <button data-act="tap">${this.tr("tapTempo")}</button>
+          <button data-act="marker">${this.tr("addMarker")}</button>
+          <label>${this.tr("key")}
+            <select data-key-root>${NOTE_NAMES.map((name, index) => `<option value="${index}" ${this.project.keyRoot === index ? "selected" : ""}>${name}</option>`).join("")}</select>
+            <select data-key-mode>
+              <option value="major" ${this.project.keyMode === "major" ? "selected" : ""}>${this.tr("major")}</option>
+              <option value="minor" ${this.project.keyMode === "minor" ? "selected" : ""}>${this.tr("minor")}</option>
+            </select>
+          </label>
           <div class="spacer"></div>
           <span class="status">${this.status || this.tr("hint")}</span>
           <button data-act="lang">${this.tr("language")}</button>
@@ -221,6 +252,7 @@ class StudioApp {
                 </div>
                 <canvas class="timeline" data-ruler height="24"></canvas>
               </div>
+              <div class="chord-strip">${this.chordStrip()}</div>
               ${this.project.tracks.map((item) => this.trackRow(item)).join("")}
             </div>
             <div class="editor">
@@ -232,6 +264,10 @@ class StudioApp {
                 ${this.tabButton("audio", "audioEdit")}
                 ${this.tabButton("auto", "auto")}
                 ${this.tabButton("drums", "drums")}
+                ${this.tabButton("session", "session")}
+                ${this.tabButton("events", "events")}
+                ${this.tabButton("score", "score")}
+                ${this.tabButton("smart", "smart")}
               </div>
               <div class="editor-body">${this.editorBody(track)}</div>
             </div>
@@ -247,6 +283,7 @@ class StudioApp {
     if (this.tab === "piano") this.drawPiano();
     if (this.tab === "audio") this.drawWave();
     if (this.tab === "auto") this.drawAuto();
+    if (this.tab === "score") this.drawScore();
   }
 
   private tabButton(tab: EditorTab, key: MessageKey): string {
@@ -273,6 +310,10 @@ class StudioApp {
     if (this.tab === "loops") return this.loopsView();
     if (this.tab === "steps") return this.stepsView(track);
     if (this.tab === "drums") return this.drumsView();
+    if (this.tab === "session") return this.sessionView(track);
+    if (this.tab === "events") return this.eventsView();
+    if (this.tab === "score") return `<canvas class="score" data-score height="220"></canvas>`;
+    if (this.tab === "smart") return this.smartView(track);
     if (this.tab === "audio") return `<canvas class="wave" data-wave height="220"></canvas>`;
     if (this.tab === "auto") return `<canvas class="auto" data-auto height="220"></canvas><div class="help">${this.tr("auto")}: click to add volume points</div>`;
     return `<canvas class="piano" data-piano height="260"></canvas>`;
@@ -292,7 +333,7 @@ class StudioApp {
         <label>${this.tr("insert")}
           <select data-fx="${track.id}">
             <option value="">${this.tr("addFx")}</option>
-            ${["eq", "compressor", "reverb", "delay", "chorus", "distortion", "limiter"].map((fx) => `<option value="${fx}">${fx}</option>`).join("")}
+            ${EFFECT_TYPES.map((fx) => `<option value="${fx}">${this.tr(`fx_${fx}` as "fx_eq")}</option>`).join("")}
           </select>
         </label>
         <small>${track.inserts.map((fx) => fx.type === "vst" ? (fx.vst?.name ?? "VST3") : fx.type).join(", ") || this.tr("empty")}</small>
@@ -363,6 +404,53 @@ class StudioApp {
       <div class="help">Creates an original drum part on the selected drum track. Edit it afterwards in the piano roll.</div>`;
   }
 
+  private chordStrip(): string {
+    const chords = this.project.chords.map((chord) => `
+      <label class="chord">${chordLabel(chord)}
+        <select data-chord-root="${chord.id}">${NOTE_NAMES.map((name, index) => `<option value="${index}" ${chord.root === index ? "selected" : ""}>${name}</option>`).join("")}</select>
+        <select data-chord-quality="${chord.id}">${CHORD_QUALITIES.map((quality) => `<option value="${quality}" ${chord.quality === quality ? "selected" : ""}>${quality}</option>`).join("")}</select>
+      </label>`).join("");
+    const markers = this.project.markers.map((marker) => `<button data-marker="${marker.id}">${escapeHtml(marker.name)}</button>`).join("");
+    return `<strong>${this.tr("chords")}</strong>${chords}<button data-act="add-chord">+</button><strong>${this.tr("markers")}</strong>${markers || `<span class="help">${this.tr("empty")}</span>`}`;
+  }
+
+  private sessionView(track: Track | undefined): string {
+    if (!track || track.type !== "instrument") return `<div class="help">${this.tr("noSelection")}</div>`;
+    return `
+      <div class="field"><label>${this.tr("session")}</label>
+        <select data-session-role>
+          ${(["drums", "bass", "keys"] as SessionRole[]).map((role) => `<option value="${role}" ${this.sessionRole === role ? "selected" : ""}>${this.tr(role === "drums" ? "drumFamily" : role)}</option>`).join("")}
+        </select>
+      </div>
+      <div class="field"><label>${this.tr("style")}</label>
+        <select data-drum-style>${["pop", "rock", "hiphop", "electronic"].map((style) => `<option value="${style}" ${this.drumStyle === style ? "selected" : ""}>${style}</option>`).join("")}</select>
+      </div>
+      <div class="field"><label>${this.tr("complexity")} ${this.drumComplexity.toFixed(2)}</label><input data-drum-c type="range" min="0" max="1" step="0.01" value="${this.drumComplexity}"></div>
+      <div class="field"><label>${this.tr("intensity")} ${this.sessionIntensity.toFixed(2)}</label><input data-session-i type="range" min="0" max="1" step="0.01" value="${this.sessionIntensity}"></div>
+      <div class="field"><button data-act="gen-session">${this.tr("generate")}</button></div>
+      <div class="help">${this.tr("sessionHint")}</div>`;
+  }
+
+  private eventsView(): string {
+    const region = this.region();
+    if (!region) return `<div class="help">${this.tr("noSelection")}</div>`;
+    const rows = region.notes.map((note) => `<tr><td>${note.pitch}</td><td>${note.start}</td><td>${note.length}</td><td>${note.velocity}</td></tr>`).join("");
+    return `<table class="events"><thead><tr><th>${this.tr("pitch")}</th><th>${this.tr("start")}</th><th>${this.tr("length")}</th><th>${this.tr("velocity")}</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+
+  private smartView(track: Track | undefined): string {
+    if (!track) return `<div class="help">${this.tr("noSelection")}</div>`;
+    const tone = track.tone ?? { mode: 0, color: 0.5, motion: 0.3 };
+    return `
+      <div class="smart">
+        <div class="field"><label>${this.tr("volume")}</label><input data-insp-vol type="range" min="0" max="1.4" step="0.01" value="${track.volume}"></div>
+        <div class="field"><label>${this.tr("color")} ${tone.color.toFixed(2)}</label><input data-tone-color type="range" min="0" max="1" step="0.01" value="${tone.color}"></div>
+        <div class="field"><label>${this.tr("motion")} ${tone.motion.toFixed(2)}</label><input data-tone-motion type="range" min="0" max="1" step="0.01" value="${tone.motion}"></div>
+        ${track.inserts.filter((slot) => slot.type !== "vst").map((slot) => Object.entries(slot.params).slice(0, 3).map(([key, value]) => `
+          <div class="field"><label>${slot.type} ${key}</label><input data-fx-param="${slot.id}" data-fx-key="${key}" type="range" min="0" max="${Math.max(1, value * 2 || 1)}" step="0.01" value="${value}"></div>`).join("")).join("")}
+      </div>`;
+  }
+
   private inspector(track: Track | undefined): string {
     const region = this.region();
     if (!track) return `<div class="help">${this.tr("noSelection")}</div>`;
@@ -376,6 +464,20 @@ class StudioApp {
         <div class="field"><label>${this.tr("motion")} ${(track.tone?.motion ?? 0.3).toFixed(2)}</label><input data-tone-motion type="range" min="0" max="1" step="0.01" value="${track.tone?.motion ?? 0.3}"></div>` : ""}
       ${needsSample(track.instrument) ? `<div class="field"><button data-act="sample">${this.tr("loadSample")}</button></div>` : ""}
       ${track.type === "instrument" && !isDrumKind(track.instrument) ? `<div class="field"><button data-act="gen-part">${this.tr("generatePart")}</button></div>` : ""}
+      ${track.type === "instrument" ? `
+        <div class="field"><label>${this.tr("transpose")}</label><input data-midi-transpose type="number" min="-24" max="24" value="${track.midiFx?.transpose ?? 0}"></div>
+        <div class="mini" style="padding:0 12px">
+          <button data-act="midi-chord" class="${track.midiFx?.chord ? "active" : ""}">${this.tr("chordFx")}</button>
+          <button data-act="midi-arp" class="${track.midiFx?.arp ? "active" : ""}">${this.tr("arp")}</button>
+          <button data-act="humanize">${this.tr("humanize")}</button>
+          <button data-act="bounce">${this.tr("bounce")}</button>
+        </div>` : `<div class="field"><button data-act="bounce">${this.tr("bounce")}</button></div>`}
+      ${track.inserts.filter((slot) => slot.type !== "vst").map((slot) => `
+        <div class="field"><label>${this.tr(`fx_${slot.type}` as "fx_eq")}</label><button data-clear-insert="${slot.id}">${this.tr("remove")}</button></div>
+        ${Object.entries(slot.params).map(([key, value]) => `
+          <div class="field"><label>${key} ${Number(value).toFixed(2)}</label>
+            <input data-fx-param="${slot.id}" data-fx-key="${key}" type="range" min="${fxMin(key)}" max="${fxMax(key, value)}" step="0.01" value="${value}">
+          </div>`).join("")}`).join("")}
       ${track.vst ? `<div class="field"><label>VST3</label><div>${escapeHtml(track.vst.name)}</div><button data-act="plugin-window">${this.tr("pluginWindow")}</button><button data-act="clear-vst">${this.tr("remove")}</button></div>
         ${(this.vstParams.get(track.id) ?? []).slice(0, 12).map((param) => `
           <div class="field"><label>${escapeHtml(param.title)}</label>
@@ -447,6 +549,52 @@ class StudioApp {
       event.stopPropagation();
       this.commit(() => { const track = findTrack(this.project, el.dataset.arm ?? null); if (track) track.arm = !track.arm; });
     }));
+    this.root.querySelector<HTMLSelectElement>("[data-key-root]")?.addEventListener("change", (event) => {
+      this.commit(() => { this.project.keyRoot = Number((event.target as HTMLSelectElement).value); });
+    });
+    this.root.querySelector<HTMLSelectElement>("[data-key-mode]")?.addEventListener("change", (event) => {
+      this.commit(() => { this.project.keyMode = (event.target as HTMLSelectElement).value === "minor" ? "minor" : "major"; });
+    });
+    this.root.querySelectorAll<HTMLSelectElement>("[data-chord-root]").forEach((el) => el.addEventListener("change", () => {
+      this.commit(() => {
+        const chord = this.project.chords.find((item) => item.id === el.dataset.chordRoot);
+        if (chord) chord.root = Number(el.value);
+      });
+    }));
+    this.root.querySelectorAll<HTMLSelectElement>("[data-chord-quality]").forEach((el) => el.addEventListener("change", () => {
+      this.commit(() => {
+        const chord = this.project.chords.find((item) => item.id === el.dataset.chordQuality);
+        if (chord) chord.quality = el.value as ChordQuality;
+      });
+    }));
+    this.root.querySelectorAll<HTMLElement>("[data-marker]").forEach((el) => el.addEventListener("click", () => {
+      const marker = this.project.markers.find((item) => item.id === el.dataset.marker);
+      if (!marker) return;
+      this.position = marker.start;
+      if (this.playing) engine.seek(this.position);
+      this.render();
+    }));
+    this.root.querySelector<HTMLSelectElement>("[data-session-role]")?.addEventListener("change", (event) => {
+      this.sessionRole = (event.target as HTMLSelectElement).value as SessionRole;
+    });
+    this.root.querySelector<HTMLInputElement>("[data-session-i]")?.addEventListener("change", (event) => {
+      this.sessionIntensity = Number((event.target as HTMLInputElement).value);
+      this.render();
+    });
+    this.root.querySelector<HTMLInputElement>("[data-midi-transpose]")?.addEventListener("change", (event) => {
+      const track = this.track();
+      if (!track) return;
+      this.commit(() => {
+        track.midiFx = { ...(track.midiFx ?? { transpose: 0, chord: false, arp: false, arpRate: 120, arpOctaves: 1 }), transpose: Number((event.target as HTMLInputElement).value) };
+      });
+    });
+    this.root.querySelectorAll<HTMLInputElement>("[data-fx-param]").forEach((el) => el.addEventListener("input", () => {
+      const track = this.track();
+      const slot = track?.inserts.find((item) => item.id === el.dataset.fxParam);
+      if (!track || !slot || !el.dataset.fxKey) return;
+      slot.params[el.dataset.fxKey] = Number(el.value);
+      void engine.setProject(this.project);
+    }));
     this.root.querySelector<HTMLInputElement>("[data-tempo]")?.addEventListener("change", (event) => {
       const value = Number((event.target as HTMLInputElement).value);
       this.commit(() => { this.project.tempo = clamp(value, 40, 220); });
@@ -479,7 +627,7 @@ class StudioApp {
     }));
     this.root.querySelectorAll<HTMLSelectElement>("[data-fx]").forEach((el) => el.addEventListener("change", () => {
       const track = findTrack(this.project, el.dataset.fx ?? null);
-      if (!track || !el.value || track.inserts.length >= 4) return;
+      if (!track || !el.value || track.inserts.length >= 8) return;
       this.commit(() => track.inserts.push(makeEffect(el.value as EffectType)));
     }));
     this.root.querySelectorAll<HTMLInputElement>("[data-send]").forEach((el) => el.addEventListener("input", () => {
@@ -795,6 +943,13 @@ class StudioApp {
     else if (action === "dup") this.duplicateRegion();
     else if (action === "del") this.deleteRegion();
     else if (action === "gen-drums") this.generateDrums();
+    else if (action === "gen-session") this.generateSession();
+    else if (action === "add-chord") this.addChord();
+    else if (action === "marker") this.addMarker();
+    else if (action === "tap") this.tapTempo();
+    else if (action === "humanize") this.humanize();
+    else if (action === "bounce") void this.bounceTrack();
+    else if (action === "midi-chord" || action === "midi-arp") this.toggleMidiFx(action === "midi-chord" ? "chord" : "arp");
     else if (action === "gen-part") this.generatePart();
     else if (action === "sample") await this.loadSample();
     else if (action === "master-lim") this.commit(() => {
@@ -971,7 +1126,7 @@ class StudioApp {
         if (track) this.vstParams.set(track.id, params);
       } else {
         const track = this.track();
-        if (!track || track.inserts.length >= 4) return;
+        if (!track || track.inserts.length >= 8) return;
         const slotId = uid("fx");
         this.commit(() => {
           track.inserts.push({ id: slotId, type: "vst", enabled: true, params: {}, vst: ref });
@@ -1483,6 +1638,14 @@ class StudioApp {
           ctx.fillText(String(bar + 1), x + 4, 16);
         }
       }
+      if (!track) {
+        for (const marker of this.project.markers) {
+          const x = (marker.start / duration) * width;
+          ctx.fillStyle = "#e0a045";
+          ctx.fillRect(x, 0, 2, height);
+          ctx.fillText(marker.name, x + 4, 16);
+        }
+      }
       if (this.project.cycle.enabled) {
         const x1 = (this.project.cycle.start / duration) * width;
         const x2 = (this.project.cycle.end / duration) * width;
@@ -1620,5 +1783,118 @@ class StudioApp {
     });
     const master = this.root.querySelector<HTMLElement>("[data-meter-master] span");
     if (master) master.style.width = `${Math.round(meters.master * 100)}%`;
+  }
+
+  private generateSession(): void {
+    const track = this.track();
+    if (!track || track.type !== "instrument") return;
+    this.commit(() => {
+      const notes = generateSessionPart({
+        role: this.sessionRole,
+        style: this.drumStyle,
+        complexity: this.drumComplexity,
+        intensity: this.sessionIntensity,
+        bars: 4,
+        chords: this.project.chords,
+        beatsPerBar: this.project.beatsPerBar,
+      });
+      const region = this.region() ?? createRegion({ name: this.tr("session"), start: 0, length: ticksPerBar() * 4, color: track.color });
+      region.notes = notes;
+      region.length = ticksPerBar() * 4;
+      if (!track.regions.includes(region)) track.regions.push(region);
+      this.selectedRegionId = region.id;
+    });
+  }
+
+  private addChord(): void {
+    this.commit(() => {
+      const last = this.project.chords[this.project.chords.length - 1];
+      const start = last ? last.start + last.length : 0;
+      this.project.chords.push({ id: uid("chd"), start, length: ticksPerBar(this.project.beatsPerBar), root: this.project.keyRoot, quality: this.project.keyMode === "minor" ? "min" : "maj" });
+    });
+  }
+
+  private addMarker(): void {
+    this.commit(() => {
+      this.project.markers.push({ id: uid("mrk"), start: this.position, name: `${this.tr("markers")} ${this.project.markers.length + 1}` });
+    });
+  }
+
+  private tapTempo(): void {
+    const now = performance.now();
+    this.tapTimes = this.tapTimes.filter((time) => now - time < 2000).concat(now);
+    if (this.tapTimes.length < 2) return;
+    const gaps = this.tapTimes.slice(1).map((time, index) => time - this.tapTimes[index]);
+    const average = gaps.reduce((sum, gap) => sum + gap, 0) / gaps.length;
+    this.commit(() => { this.project.tempo = Math.max(40, Math.min(220, Math.round(60000 / average))); });
+  }
+
+  private humanize(): void {
+    const region = this.region();
+    if (!region) return;
+    this.commit(() => {
+      region.notes = region.notes.map((note) => ({
+        ...note,
+        start: Math.max(0, note.start + Math.round((Math.random() - 0.5) * 18)),
+        velocity: Math.max(1, Math.min(127, note.velocity + Math.round((Math.random() - 0.5) * 12))),
+      }));
+    });
+  }
+
+  private toggleMidiFx(kind: "chord" | "arp"): void {
+    const track = this.track();
+    if (!track) return;
+    this.commit(() => {
+      const fx = track.midiFx ?? { transpose: 0, chord: false, arp: false, arpRate: 120, arpOctaves: 1 };
+      track.midiFx = { ...fx, [kind]: !fx[kind] };
+    });
+  }
+
+  private async bounceTrack(): Promise<void> {
+    const track = this.track();
+    if (!track) return;
+    this.status = this.tr("bounce");
+    this.render();
+    const wavBase64 = await engine.bounceTrack(this.project, track.id);
+    this.commit(() => {
+      const audio = createTrack("audio", this.project.tracks.length, "sampler");
+      audio.name = `${track.name} bounce`;
+      audio.regions.push(createRegion({
+        name: audio.name,
+        start: 0,
+        length: projectDuration(this.project),
+        color: audio.color,
+        audio: { name: audio.name, sampleRate: 44100, channels: 2, wavBase64, offset: 0, fadeIn: 0, fadeOut: 0, gain: 1 },
+      }));
+      this.project.tracks.push(audio);
+      this.selectedTrackId = audio.id;
+      this.selectedRegionId = audio.regions[0]?.id ?? null;
+    });
+  }
+
+  private drawScore(): void {
+    const canvas = this.root.querySelector<HTMLCanvasElement>("[data-score]");
+    const region = this.region();
+    const ctx = canvas ? this.sizeCanvas(canvas) : null;
+    if (!canvas || !ctx || !region) return;
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    ctx.clearRect(0, 0, width, height);
+    ctx.strokeStyle = "#8b93a3";
+    for (let line = 0; line < 5; line++) {
+      const y = 48 + line * 12;
+      ctx.beginPath();
+      ctx.moveTo(16, y);
+      ctx.lineTo(width - 16, y);
+      ctx.stroke();
+    }
+    for (const note of region.notes) {
+      const x = 36 + (note.start / Math.max(1, region.length)) * (width - 52);
+      const y = 96 - (note.pitch - 60) * 3;
+      ctx.fillStyle = "#e0a045";
+      ctx.beginPath();
+      ctx.ellipse(x, y, 5, 4, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 }
